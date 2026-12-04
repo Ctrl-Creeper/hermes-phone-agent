@@ -23,7 +23,7 @@ optional_env:
     prompt: "Helper APK port"
     password: false
   - name: PHONE_EVENTS_RATE_LIMIT
-    description: "Max events per second (default: 2)"
+    description: "Max events per second (default: 10)"
     prompt: "Rate limit (events/sec)"
     password: false
   - name: PHONE_EVENTS_REDACT_OTP

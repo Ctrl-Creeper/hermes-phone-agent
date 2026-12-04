@@ -93,3 +93,12 @@ def test_public_dispatch_routes_history_request():
         'chat': 'Example', 'query': 'meeting', 'max_pages': 1}))
     assert result['ok']
     assert result['meta']['query'] == 'meeting'
+
+
+def test_history_logs_page_limit_clamp(caplog):
+    phone = SearchPhone()
+    result = search_history(phone, 'Example', 'meeting', max_pages=9)
+    assert result.ok
+    assert result.meta['stop_reason'] == 'repeated_page'
+    assert phone.scrolls == 1
+    assert 'max_pages clamped from 9 to 8' in caplog.text

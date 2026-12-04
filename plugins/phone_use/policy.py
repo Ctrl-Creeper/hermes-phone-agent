@@ -283,8 +283,8 @@ def _compile_glob(pattern: str) -> Optional[re.Pattern]:
 def _compile_regex(pattern: str, label: str) -> Optional[re.Pattern]:
     try:
         return re.compile(pattern)
-    except re.error as e:
-        logger.warning("invalid regex in %s: %s", label, e)
+    except (re.error, TypeError, OverflowError, RecursionError) as e:
+        logger.warning("invalid regex in %s, skipping rule: %s", label, e)
         return None
 
 
@@ -325,8 +325,12 @@ def _parse_config(raw: Dict[str, Any]) -> PhonePolicy:
 
         event = match.get("event", "")
         conversation_type = str(match.get("conversation_type", "")).strip().casefold()
-        title_rx = _compile_regex(match["title_regex"], f"rule {i} title_regex") if match.get("title_regex") else None
-        body_rx = _compile_regex(match["body_regex"], f"rule {i} body_regex") if match.get("body_regex") else None
+        title_pattern = match.get("title_regex")
+        body_pattern = match.get("body_regex")
+        title_rx = _compile_regex(title_pattern, f"rule {i} title_regex") if title_pattern else None
+        body_rx = _compile_regex(body_pattern, f"rule {i} body_regex") if body_pattern else None
+        if (title_pattern and title_rx is None) or (body_pattern and body_rx is None):
+            continue
 
         behavior = entry.get("behavior", BEHAVIOR_REPORT)
         if behavior not in _VALID_BEHAVIORS:

@@ -1645,6 +1645,14 @@ def _reply_once(backend: PhoneBackend, chat: str, text: str, *, quote_text: str 
     )
 
 
+def _clamp_page_limit(value: int, parameter: str) -> int:
+    requested = int(value)
+    bounded = max(1, min(requested, 8))
+    if bounded != requested:
+        logger.warning("WeChat %s clamped from %d to %d", parameter, requested, bounded)
+    return bounded
+
+
 def reply(backend: PhoneBackend, chat: str, text: str, *, quote_text: str = '',
           quote_sender: str = '', quote_context: str = '', quote_max_pages: int = 3,
           on_delivery: Optional[Callable[[str], None]] = None,
@@ -1679,7 +1687,7 @@ def reply(backend: PhoneBackend, chat: str, text: str, *, quote_text: str = '',
                            or len(quote_context) > 2000 or len(quote_sender) > 100):
             result.message = 'invalid quote text or hints'
             return result
-        quote_max_pages = max(1, min(int(quote_max_pages), 8))
+        quote_max_pages = _clamp_page_limit(quote_max_pages, "quote_max_pages")
         for attempt in range(1 if quote_text else 2):
             try:
                 if quote_text or on_delivery is not None:
@@ -1812,7 +1820,7 @@ def search_history(backend: PhoneBackend, chat: str, query: str, *, max_pages: i
         if not isinstance(query, str) or not query.strip() or len(query) > 100:
             result.message = 'query must contain 1–100 characters'
             return result
-        max_pages = max(1, min(int(max_pages), 8))
+        max_pages = _clamp_page_limit(max_pages, "max_pages")
         opened = open_chat(backend, chat)
         if not opened.ok or opened.capture is None:
             result.message = opened.message

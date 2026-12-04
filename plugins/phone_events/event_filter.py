@@ -7,11 +7,16 @@ pass through this filter before reaching the conversation loop.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import time
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Set
+
+
+logger = logging.getLogger(__name__)
+DEFAULT_RATE_LIMIT = 10.0
 
 
 @dataclass
@@ -44,7 +49,7 @@ class EventFilter:
 
     def __init__(
         self,
-        max_events_per_second: float = 2.0,
+        max_events_per_second: float = DEFAULT_RATE_LIMIT,
         dedup_window_seconds: float = 10.0,
         allowed_packages: Optional[Set[str]] = None,
     ):
@@ -59,7 +64,7 @@ class EventFilter:
 
     @classmethod
     def from_env(cls) -> "EventFilter":
-        rate = float(os.environ.get("PHONE_EVENTS_RATE_LIMIT", "2"))
+        rate = float(os.environ.get("PHONE_EVENTS_RATE_LIMIT", str(DEFAULT_RATE_LIMIT)))
         pkgs_str = os.environ.get("PHONE_EVENTS_ALLOWED_PACKAGES", "")
         allowed = set(p.strip() for p in pkgs_str.split(",") if p.strip()) or None
         return cls(max_events_per_second=rate, allowed_packages=allowed)
@@ -75,14 +80,15 @@ class EventFilter:
                 if event.package not in self._allowed_packages:
                     return False
 
-            # Rate limiting (sliding window)
+            # Rate limiting (one-second window)
             if now - self._event_count_window_start > 1.0:
                 self._event_count = 0
                 self._event_count_window_start = now
             if rate_limit:
                 self._event_count += 1
-            if rate_limit and self._event_count > self._max_rate:
-                return False
+                if self._event_count > self._max_rate:
+                    logger.warning("Dropping phone event: rate limit of %g events/sec exceeded", self._max_rate)
+                    return False
 
             if not deduplicate:
                 return True

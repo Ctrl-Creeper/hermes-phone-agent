@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 CARRY_SILENCE_SECONDS = 300.0
 
 # A reply may be split into a few messages; more is a runaway turn.
-MAX_SENDS_PER_TURN = 3
+DEFAULT_MAX_SENDS_PER_TURN = 3
 
 # Final-response marker: the agent pauses a conversation that keeps pushing
 # requests it already declined. The lane drops notifications for cooldown_minutes.
@@ -56,6 +56,7 @@ class ParticipationSettings:
     reply_tendency: float = 0.5
     reply_tendencies: tuple[tuple[str, float], ...] = ()
     cooldown_minutes: float = 5.0
+    max_sends_per_turn: int = DEFAULT_MAX_SENDS_PER_TURN
 
     @classmethod
     def from_config(cls, raw: Any, *, conversation_type: str = 'group') -> ParticipationSettings:
@@ -90,6 +91,9 @@ class ParticipationSettings:
         count = raw.get('max_messages', defaults.max_messages)
         if type(count) is not int or not 1 <= count <= 256:
             raise ValueError(f'{label}.max_messages must be between 1 and 256')
+        max_sends = raw.get('max_sends_per_turn', defaults.max_sends_per_turn)
+        if type(max_sends) is not int or max_sends < 1:
+            raise ValueError(f'{label}.max_sends_per_turn must be a positive integer')
         if values['max_wait_seconds'] < values['quiet_seconds']:
             raise ValueError(f'{label}.max_wait_seconds must be at least quiet_seconds')
         titles = raw.get('titles', [])
@@ -100,7 +104,7 @@ class ParticipationSettings:
                                                      label, conversation_type)
         return cls(enabled=True, conversation_type=conversation_type, mention_names=tuple(n.strip().lstrip('@') for n in names),
                    max_messages=count, titles=tuple(t.strip() for t in titles),
-                   reply_tendency=tendency, reply_tendencies=tendencies, **values)
+                   reply_tendency=tendency, reply_tendencies=tendencies, max_sends_per_turn=max_sends, **values)
 
     def tendency_for(self, title: str) -> float:
         key = title.strip().casefold()
@@ -230,6 +234,7 @@ class ConversationBatch:
     reply_tendency: float = 0.5
     # Kept only for host policy revalidation, never formatted into model input.
     policy_inputs: tuple[dict[str, str], ...] = field(default=(), repr=False)
+    max_sends_per_turn: int = DEFAULT_MAX_SENDS_PER_TURN
 
     @property
     def destination(self) -> str:
@@ -381,6 +386,7 @@ class ConversationParticipation:
         pending = carried + fresh
         batch = ConversationBatch(
             carried=len(carried),
+            max_sends_per_turn=self.settings.max_sends_per_turn,
             lane=lane, conversation_type=self.settings.conversation_type, events=tuple(o.event for o in pending),
             reply_tendency=self._tendency(state.title),
             decisions=tuple(o.decision for o in pending),
@@ -455,9 +461,9 @@ def guard_conversation_tool(tool_name: str, args: dict | None = None, **kwargs):
             return None
     elif tool_name == 'phone_use':
         action = args.get('action')
-        if action == 'wechat_reply' and batch.sends >= MAX_SENDS_PER_TURN:
+        if action == 'wechat_reply' and batch.sends >= batch.max_sends_per_turn:
             return {'action': 'block', 'message': (
-                f'This turn already sent {MAX_SENDS_PER_TURN} messages; finish without sending more.')}
+                f'This turn already sent {batch.max_sends_per_turn} messages; finish without sending more.')}
         allowed = action == 'wechat_reply' or (batch.invited and action == 'wechat_collect_context')
         target = args.get('chat')
         if allowed and isinstance(target, str) and target.strip() == batch.destination:

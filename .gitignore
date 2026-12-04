@@ -18,3 +18,4 @@ helper-apk/app/build/
 helper-apk/build/
 helper-apk/.gradle/
 .DS_Store
+.serena/

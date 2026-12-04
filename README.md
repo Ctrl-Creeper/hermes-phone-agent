@@ -94,7 +94,7 @@ platforms:
 ```
 
 `ANDROID_SERIAL` remains a legacy fallback for standalone use.
-Notification reports are redacted and truncated by default. Set
+Notification reports are redacted and limited to 1,000 characters per field by default. Set
 `raw_notifications: true` only when the Telegram destination is private and
 you explicitly want verbatim notification title/body delivery.
 

@@ -169,7 +169,7 @@ APK 无需更新。缺少解码器返回 `unavailable`，旧程序返回 `helper
 实验性[微信通知缓冲与自然回复](CONVERSATION_PARTICIPATION.md)会按私聊或群聊积累收到的通知，
 再由同一次模型调用决定沉默或自然回复。缓冲期间不读屏、不操作手机、不调用模型；
 已经开始的任务继续完成，新消息进入下一批。群聊与私聊分别通过
-`group_participation`、`private_participation` 开启，并需要对应自动任务策略。
+`group_participation`、`private_participation` 开启，并需要对应自动任务策略。两项配置都支持填写 `max_sends_per_turn`（正整数，默认 3）。
 私聊默认合并 0.75 秒、最长等 3 秒，不套用群聊冷却；自然收尾时可以沉默。
 插件读不到微信免打扰开关：只有微信确实
 只为免打扰群产生 @ 通知时，这些群才保持仅 @ 触发；微信前台缺失的通知也不会自动补读。

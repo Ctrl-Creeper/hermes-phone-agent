@@ -294,3 +294,13 @@ def test_sender_can_be_confirmed_by_preview_when_ocr_has_no_sender_metadata():
     phone = OCRPhone()
     result = wechat.reply(phone, 'Example Chat', '好的', quote_text=phone.original, quote_sender='Alice')
     assert result.ok, result.message
+
+
+def test_reply_logs_quote_page_limit_clamp(caplog):
+    phone = QuotePhone()
+    result = wechat.reply(phone, 'Example Chat', '好的', quote_text=phone.original,
+                          quote_max_pages=9)
+    assert result.ok, result.message
+    assert result.meta['quote_verified'] is True
+    assert phone.calls.count(('tap', 6)) == 1
+    assert 'quote_max_pages clamped from 9 to 8' in caplog.text

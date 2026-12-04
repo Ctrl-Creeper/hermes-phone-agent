@@ -4539,7 +4539,7 @@ def test_logcat_event_cannot_grant_auto_action_context(monkeypatch):
 def test_report_notification_redacts_and_truncates_by_default(monkeypatch):
     raw_body = (
         "验证码 123456，联系 alice@example.com，电话 +886912345678。"
-        + "长消息" * 80
+        + "长消息" * 400
     )
     decision = PolicyDecision(behavior="report")
     policy = types.SimpleNamespace(evaluate_event=lambda **kwargs: decision)

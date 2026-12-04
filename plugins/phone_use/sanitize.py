@@ -14,9 +14,7 @@ from typing import Optional
 # escaping is error-prone and a single miss is a command injection.
 _SHELL_META_CHARS = re.compile(r'[;|&`$(){}\\<>\n\r\x00]')
 
-# Patterns that must never appear in typed text or shell commands.
-# Even if the agent is instructed by prompt injection to type these,
-# they are blocked before reaching ADB.
+# Block dangerous commands and shell arguments before they reach ADB.
 _BLOCKED_SHELL_PATTERNS = [
     re.compile(r"rm\s+-r", re.IGNORECASE),
     re.compile(r"rm\s+/", re.IGNORECASE),
@@ -51,9 +49,6 @@ ALLOWED_KEYCODES = frozenset({
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
 })
 
-# Maximum text length the agent can type in one call.
-MAX_TYPE_LENGTH = 500
-
 # Maximum shell command length.
 MAX_SHELL_LENGTH = 200
 
@@ -83,17 +78,9 @@ def sanitize_shell_arg(value: str, field_name: str = "argument") -> str:
 
 
 def validate_text_input(text: str) -> str:
-    """Validate text before typing via ADB input."""
-    if len(text) > MAX_TYPE_LENGTH:
-        raise ValueError(
-            f"text too long ({len(text)} chars, max {MAX_TYPE_LENGTH}). "
-            f"Split into multiple type calls."
-        )
+    """Validate literal text before typing."""
     if '\x00' in text:
         raise ValueError("text contains null byte")
-    for pat in _BLOCKED_SHELL_PATTERNS:
-        if pat.search(text):
-            raise ValueError(f"text matches blocked pattern: {pat.pattern!r}")
     return text
 
 

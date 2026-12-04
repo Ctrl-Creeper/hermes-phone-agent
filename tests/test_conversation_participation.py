@@ -29,7 +29,7 @@ def test_quiet_window_batches_notifications_without_running_work_on_admission():
         async def dispatch(batch):
             batches.append(batch)
             ready.set()
-        scheduler = ConversationParticipation(settings(), dispatch)
+        scheduler = ConversationParticipation(settings(max_sends_per_turn=5), dispatch)
         scheduler.observe('A', event('first'), SimpleNamespace())
         scheduler.observe('A', event('second', timestamp=2), SimpleNamespace())
         assert batches == []
@@ -37,6 +37,7 @@ def test_quiet_window_batches_notifications_without_running_work_on_admission():
         scheduler.close()
         assert [e.body for e in batches[0].events] == ['first', 'second']
         assert batches[0].metrics['observed_notifications'] == 2
+        assert batches[0].max_sends_per_turn == 5
     asyncio.run(scenario())
 
 
@@ -678,14 +679,19 @@ def test_batched_turn_keeps_conversation_session_lane():
     assert adapter._conversation_lane(batched)[0] == adapter._conversation_lane(plain)[0]
 
 
-def test_turn_send_cap_blocks_after_split_messages():
+@pytest.mark.parametrize('limit', [3, 5])
+def test_turn_send_cap_blocks_after_split_messages(limit):
     from plugins.phone_events.participation import (
-        MAX_SENDS_PER_TURN, bind_conversation_turn, guard_conversation_tool, record_conversation_reply)
-    batch = ConversationBatch(lane='x', events=(event('hi'),), decisions=(), invited=False, metrics={})
+        bind_conversation_turn, guard_conversation_tool, record_conversation_reply)
+    config = ParticipationSettings.from_config({
+        'enabled': True, 'mention_names': ['agent'], **({'max_sends_per_turn': limit} if limit != 3 else {}),
+    })
+    batch = ConversationBatch(lane='x', events=(event('hi'),), decisions=(), invited=False,
+                              metrics={}, max_sends_per_turn=config.max_sends_per_turn)
     args = {'action': 'wechat_reply', 'chat': 'Group A', 'text': 'a'}
     sent = '{"ok": true, "meta": {"delivery_attempted": true}}'
     with bind_conversation_turn(batch):
-        for _ in range(MAX_SENDS_PER_TURN):
+        for _ in range(limit):
             assert guard_conversation_tool('phone_use', args) is None
             record_conversation_reply('phone_use', args, sent)
         assert guard_conversation_tool('phone_use', args)['action'] == 'block'
@@ -865,3 +871,11 @@ def test_cooldown_marker_is_inert_outside_a_turn_or_inside_text():
         {'enabled': True, 'cooldown_minutes': 10}, conversation_type='private').cooldown_minutes == 10
     with pytest.raises(ValueError):
         ParticipationSettings.from_config({'enabled': True, 'cooldown_minutes': 0}, conversation_type='private')
+
+
+@pytest.mark.parametrize('limit', [0, -1, True, 2.5, '5'])
+def test_turn_send_cap_requires_a_positive_integer(limit):
+    with pytest.raises(ValueError, match='max_sends_per_turn'):
+        ParticipationSettings.from_config({
+            'enabled': True, 'mention_names': ['agent'], 'max_sends_per_turn': limit,
+        })

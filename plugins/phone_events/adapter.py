@@ -116,8 +116,12 @@ _GROUP_PARTICIPATION_PROMPT = (
     "bookkeeping, login, payment or unrelated tools. "
     "Each batch includes invitation, observed discussion pace and recent reply "
     "counts. Decide the value of speaking while composing your response in this "
-    "same turn; do not run another classifier. An @ mention asking for help deserves a "
-    "response. Without one, follow the effective reply tendency stated in the "
+    "same turn; do not run another classifier. When the batch's @ mention "
+    "request is True, a request for help deserves a response. Only the names "
+    "under 'Invite by mentioning' are you: an @ of any other name, even one "
+    "resembling yours or a former name of yours, addresses someone else, so "
+    "never answer or fulfil it as if it were for you. Without an invitation, "
+    "follow the effective reply tendency stated in the "
     "batch (from 0 to 1, already decayed after your recent uninvited replies). "
     "At 1, reply once to every batch and never return NO_REPLY. For any value "
     "below 1, default to NO_REPLY unless the content clearly justifies speaking "
@@ -726,6 +730,8 @@ class PhoneEventAdapter:
         self._target_user_name = str(extra.get("telegram_user_name", "phone-agent")).strip()
         self._target_profile = str(extra.get("telegram_profile", "")).strip() or None
         self._persona_prompt = str(extra.get("persona_prompt", "")).strip()
+        self._phone_provider = str(extra.get("provider", "")).strip()
+        self._phone_model = str(extra.get("model", "")).strip()
         self._serial = str(
             extra.get("serial") or os.environ.get("ANDROID_SERIAL", "")
         ).strip() or None
@@ -1246,6 +1252,12 @@ class PhoneEventAdapter:
             return
 
         source = self._source_for_event(phone_event)
+        runner = getattr(self, "gateway_runner", None)
+        if runner is not None:
+            try:
+                self._pin_phone_model(runner, runner._session_key_for_source(source))
+            except Exception:
+                logger.exception("Could not pin phone model; using gateway default")
         message = MessageEvent(
             text=formatted,
             message_type=MessageType.TEXT,
@@ -1270,7 +1282,6 @@ class PhoneEventAdapter:
             ),
             loop,
         )
-        runner = getattr(self, "gateway_runner", None)
         if runner is not None:
             try:
                 key = runner._session_key_for_source(source)
@@ -1284,6 +1295,31 @@ class PhoneEventAdapter:
                 logger.exception("Could not track phone dispatch session")
         future.add_done_callback(self._log_dispatch_result)
         return future
+
+    def _pin_phone_model(self, runner: Any, key: str) -> None:
+        """Route phone lanes to extra.provider/extra.model via a session override."""
+        provider = getattr(self, "_phone_provider", "")
+        model = getattr(self, "_phone_model", "")
+        if not (provider and model):
+            return
+        overrides = getattr(runner, "_session_model_overrides", None)
+        if not isinstance(overrides, dict):
+            return
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+
+        runtime = resolve_runtime_provider(
+            requested=provider, target_model=model,
+        )
+        override = {"model": model}
+        override.update(
+            (k, runtime.get(k)) for k in ("provider", "api_key", "base_url", "api_mode")
+        )
+        if overrides.get(key) != override:
+            overrides[key] = override
+            # Only evict on change so an unchanged lane keeps its prompt cache.
+            evict = getattr(runner, "_evict_cached_agent", None)
+            if callable(evict):
+                evict(key)
 
     def _forget_phone_dispatch(self, future) -> None:
         with self._phone_dispatch_lock:

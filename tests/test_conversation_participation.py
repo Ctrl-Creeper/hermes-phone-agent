@@ -1000,6 +1000,54 @@ def test_describe_reply_tendency_covers_calibrated_bands():
     assert 'never return NO_REPLY' in describe_reply_tendency(1.0)
 
 
+def test_pin_phone_model_sets_override_and_evicts_only_on_change(monkeypatch):
+    import sys
+    import types
+    from plugins.phone_events.adapter import PhoneEventAdapter
+
+    resolved = {'provider': 'custom', 'api_key': 'k', 'base_url': 'https://x', 'api_mode': 'chat'}
+    fake_mod = types.ModuleType('hermes_cli.runtime_provider')
+    fake_mod.resolve_runtime_provider = lambda *, requested, target_model: {**resolved, 'provider': requested}
+    monkeypatch.setitem(sys.modules, 'hermes_cli', types.ModuleType('hermes_cli'))
+    monkeypatch.setitem(sys.modules, 'hermes_cli.runtime_provider', fake_mod)
+
+    owner = object.__new__(PhoneEventAdapter)
+    owner._phone_provider = 'custom'
+    owner._phone_model = 'fast-model'
+    evicted = []
+    runner = SimpleNamespace(
+        _session_model_overrides={},
+        _evict_cached_agent=lambda key: evicted.append(key),
+    )
+
+    owner._pin_phone_model(runner, 'lane-1')
+    assert runner._session_model_overrides['lane-1']['model'] == 'fast-model'
+    assert evicted == ['lane-1']
+
+    # Repeated call with identical override must keep the cached agent / prompt cache.
+    owner._pin_phone_model(runner, 'lane-1')
+    assert evicted == ['lane-1']
+
+    # Changing model updates override and evicts once.
+    owner._phone_model = 'faster-model'
+    owner._pin_phone_model(runner, 'lane-1')
+    assert runner._session_model_overrides['lane-1']['model'] == 'faster-model'
+    assert evicted == ['lane-1', 'lane-1']
+
+    # Missing overrides dict or empty config is a safe no-op.
+    owner._pin_phone_model(SimpleNamespace(), 'lane-1')
+    owner._phone_model = ''
+    owner._pin_phone_model(runner, 'lane-2')
+    assert 'lane-2' not in runner._session_model_overrides
+
+
+def test_group_prompt_guards_former_names_and_group_cooldown():
+    from plugins.phone_events.adapter import _GROUP_PARTICIPATION_PROMPT
+    assert 'Invite by mentioning' in _GROUP_PARTICIPATION_PROMPT
+    assert 'former name' in _GROUP_PARTICIPATION_PROMPT
+    assert 'COOLDOWN' in _GROUP_PARTICIPATION_PROMPT
+
+
 @pytest.mark.parametrize('limit', [0, -1, True, 2.5, '5'])
 def test_turn_send_cap_requires_a_positive_integer(limit):
     with pytest.raises(ValueError, match='max_sends_per_turn'):

@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, Optional
 
 from .participation import (
     ConversationBatch, ConversationParticipation, HotReplyTendency, KnownGroups, ParticipationSettings,
-    bind_conversation_turn,
+    bind_conversation_turn, describe_reply_tendency,
 )
 
 logger = logging.getLogger(__name__)
@@ -117,14 +117,25 @@ _GROUP_PARTICIPATION_PROMPT = (
     "Each batch includes invitation, observed discussion pace and recent reply "
     "counts. Decide the value of speaking while composing your response in this "
     "same turn; do not run another classifier. An @ mention asking for help deserves a "
-    "response. Without one, follow the owner's reply tendency stated in the "
-    "batch, from 0 to 1. At 1, reply once to every batch and never return "
-    "NO_REPLY. Higher values mean joining more readily, including brief social "
-    "replies and reactions; lower values mean replying only with a clearly "
-    "useful new contribution, a question to everyone or a topic about you. "
-    "Respond to the batch as a whole, not to every message in it. Avoid "
-    "repeating others or dominating the discussion. When you choose silence, "
-    "return exactly NO_REPLY without using any tools. "
+    "response. Without one, follow the effective reply tendency stated in the "
+    "batch (from 0 to 1, already decayed after your recent uninvited replies). "
+    "At 1, reply once to every batch and never return NO_REPLY. For any value "
+    "below 1, default to NO_REPLY unless the content clearly justifies speaking "
+    "at that band: around 0.5 behave like a normal restrained group member who "
+    "stays silent on most chatter and chimes in only with real value or a "
+    "natural joke; lower values require stronger need; higher values allow "
+    "more social participation while still yielding the floor after speaking. "
+    "Do not chime in just to acknowledge announcements ('收到'), say you do "
+    "not know the answer, offer generic comfort, or reply to remarks that you "
+    "talk too much or have been quiet. Respond to the batch as a whole, not "
+    "to every message in it. Avoid repeating others or dominating the "
+    "discussion. When you choose silence, return exactly NO_REPLY without "
+    "using any tools. "
+    "If group members (especially the owner) tell you to talk less, shut up, "
+    "or stop chiming in, or repeatedly bait/harass you, do not send a "
+    "farewell or 'I will talk less' reply; return exactly COOLDOWN with no "
+    "tool calls. The host then pauses uninvited replies in this group until "
+    "cooldown expires or someone @-mentions you. "
     "Notifications can be incomplete, cumulative or truncated. Ordinary "
     "participation must use the observed context and must not inspect the phone "
     "or search just to decide whether to speak. An @-mentioned request may use "
@@ -1106,7 +1117,7 @@ class PhoneEventAdapter:
             f"[AUTO] [TASK_SOURCE] WeChat {batch.conversation_type} notification batch",
             f"Destination: {_wrap_phone_data(batch.destination)}",
             f"@ mention request: {batch.invited}",
-            *([f"Reply tendency (0 = only when invited, 1 = reply to every batch): {batch.reply_tendency:g}",
+            *([f"Reply tendency (0 = only when invited, 1 = reply to every batch): {describe_reply_tendency(batch.reply_tendency)}",
                f"Invite by mentioning: {' '.join('@' + n for n in self._group_settings.mention_names)}"]
               if batch.conversation_type == "group" else []),
             f"Observed metrics (notifications are incomplete): {json.dumps(batch.metrics)}",

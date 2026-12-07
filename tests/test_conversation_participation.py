@@ -865,12 +865,139 @@ def test_cooldown_marker_is_inert_outside_a_turn_or_inside_text():
     with bind_conversation_turn(batch):
         assert apply_conversation_cooldown(response_text='I will not COOLDOWN') is None
     with bind_conversation_turn(group):
-        assert apply_conversation_cooldown(response_text='COOLDOWN') is None  # Injectable by any member.
-    assert batch.cooldown is group.cooldown is False
+        assert apply_conversation_cooldown(response_text='I will not COOLDOWN') is None
+        notice = apply_conversation_cooldown(response_text='COOLDOWN')
+        assert notice and '静默退避' in notice
+    assert batch.cooldown is False
+    assert group.cooldown is True
     assert ParticipationSettings.from_config(
         {'enabled': True, 'cooldown_minutes': 10}, conversation_type='private').cooldown_minutes == 10
     with pytest.raises(ValueError):
         ParticipationSettings.from_config({'enabled': True, 'cooldown_minutes': 0}, conversation_type='private')
+
+
+def test_group_cooldown_holds_uninvited_chatter_and_mention_lifts_it():
+    from plugins.phone_events.participation import apply_conversation_cooldown, bind_conversation_turn
+
+    async def scenario():
+        batches, got = [], asyncio.Event()
+        async def dispatch(batch):
+            batches.append(batch)
+            if len(batches) == 1:
+                with bind_conversation_turn(batch):
+                    assert apply_conversation_cooldown(response_text='COOLDOWN')
+            got.set()
+        config = replace(settings(), cooldown_minutes=10.0)
+        scheduler = ConversationParticipation(config, dispatch)
+        scheduler.observe('A', event('Alice: 太贫了闭嘴'), None)
+        await asyncio.wait_for(got.wait(), 1)
+        got.clear()
+        await asyncio.sleep(.01)
+        # Uninvited chatter during group cooldown is held, not dispatched.
+        scheduler.observe('A', event('Bob: ordinary chatter', timestamp=2), None)
+        await asyncio.sleep(.08)
+        assert len(batches) == 1
+        # An @ mention wakes the group immediately with held context and lifts cooldown.
+        scheduler.observe('A', event('Bob: @agent help', timestamp=3), None)
+        await asyncio.wait_for(got.wait(), 1)
+        got.clear()
+        assert batches[1].invited is True
+        assert [e.body for e in batches[1].events] == ['Bob: ordinary chatter', 'Bob: @agent help']
+        await asyncio.sleep(.01)
+        # Cooldown was lifted, so subsequent uninvited chatter resumes normally.
+        scheduler.observe('A', event('Carol: follow-up', timestamp=4), None)
+        await asyncio.wait_for(got.wait(), 1)
+        scheduler.close()
+        assert len(batches) == 3
+        assert batches[2].invited is False
+        assert [e.body for e in batches[2].events] == ['Carol: follow-up']
+    asyncio.run(scenario())
+
+
+def test_group_uninvited_tendency_decays_after_recent_uninvited_replies_only():
+    from plugins.phone_events.participation import effective_reply_tendency
+
+    assert effective_reply_tendency(0.0, 3) == 0.0
+    assert effective_reply_tendency(1.0, 3) == 1.0
+    assert effective_reply_tendency(0.6, 0) == 0.6
+    assert effective_reply_tendency(0.6, 1) == 0.27
+    assert effective_reply_tendency(0.6, 2) == 0.12
+
+    async def scenario():
+        batches, got = [], asyncio.Event()
+        async def dispatch(batch):
+            batches.append(batch)
+            batch.evaluated = True
+            batch.replied = True
+            got.set()
+        scheduler = ConversationParticipation(settings(reply_tendency=0.6), dispatch)
+        # 1) First uninvited reply: full base tendency (0.6).
+        scheduler.observe('A', event('Alice: topic 1', timestamp=1), None)
+        await asyncio.wait_for(got.wait(), 1)
+        got.clear()
+        await asyncio.sleep(.01)
+        # 2) Invited reply does not add to uninvited reply saturation.
+        scheduler.observe('A', event('Alice: @agent question', timestamp=2), None)
+        await asyncio.wait_for(got.wait(), 1)
+        got.clear()
+        await asyncio.sleep(.01)
+        # 3) Next uninvited turn sees decayed tendency from the 1 uninvited reply (0.27).
+        scheduler.observe('A', event('Bob: topic 2', timestamp=3), None)
+        await asyncio.wait_for(got.wait(), 1)
+        scheduler.close()
+        assert batches[0].reply_tendency == 0.6
+        assert batches[1].reply_tendency == 0.27
+        assert batches[2].reply_tendency == 0.27
+        assert batches[2].metrics['uninvited_replies_last_five_minutes'] == 1
+        assert batches[2].metrics['base_reply_tendency'] == 0.6
+    asyncio.run(scenario())
+
+
+def test_adaptive_quiet_window_stretches_after_silent_turns_and_resets_on_reply():
+    async def scenario():
+        batches, got = [], asyncio.Event()
+        async def dispatch(batch):
+            batches.append(batch)
+            batch.evaluated = True
+            batch.replied = len(batches) == 2
+            got.set()
+        scheduler = ConversationParticipation(
+            replace(settings(), quiet_seconds=.03, max_wait_seconds=.2, min_interval_seconds=0),
+            dispatch,
+        )
+        # First turn stays silent -> silent_streak becomes 1.
+        scheduler.observe('A', event('m1', timestamp=1), None)
+        await asyncio.wait_for(got.wait(), 1)
+        got.clear()
+        await asyncio.sleep(.01)
+        # Second turn waits longer (2x quiet = 0.06s), so a message arriving at 0.035s merges.
+        scheduler.observe('A', event('m2', timestamp=2), None)
+        await asyncio.sleep(.035)
+        assert len(batches) == 1
+        scheduler.observe('A', event('m3', timestamp=3), None)
+        await asyncio.wait_for(got.wait(), 1)
+        got.clear()
+        assert [e.body for e in batches[1].events] == ['m1', 'm2', 'm3']
+        # Second turn replied -> silent_streak resets to 0 -> third turn is fast again.
+        await asyncio.sleep(.01)
+        t0 = asyncio.get_running_loop().time()
+        scheduler.observe('A', event('m4', timestamp=4), None)
+        await asyncio.wait_for(got.wait(), 1)
+        elapsed = asyncio.get_running_loop().time() - t0
+        scheduler.close()
+        assert elapsed < .055
+    asyncio.run(scenario())
+
+
+def test_describe_reply_tendency_covers_calibrated_bands():
+    from plugins.phone_events.participation import describe_reply_tendency
+    assert 'invite-only' in describe_reply_tendency(0.0)
+    assert 'very low' in describe_reply_tendency(0.15)
+    assert 'low' in describe_reply_tendency(0.35)
+    assert 'moderate' in describe_reply_tendency(0.5)
+    assert 'active' in describe_reply_tendency(0.75)
+    assert 'very active' in describe_reply_tendency(0.9)
+    assert 'never return NO_REPLY' in describe_reply_tendency(1.0)
 
 
 @pytest.mark.parametrize('limit', [0, -1, True, 2.5, '5'])

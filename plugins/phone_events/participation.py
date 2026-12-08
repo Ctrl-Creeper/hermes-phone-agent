@@ -201,8 +201,11 @@ class HotReplyTendency:
         if mtime is not None and mtime != self._mtime:
             self._mtime = mtime
             try:
-                import yaml
-                raw = yaml.safe_load(self._path.read_text(encoding='utf-8')) or {}
+                try:
+                    from hermes_plugins.phone_use.policy import safe_load_yaml
+                except ImportError:
+                    from plugins.phone_use.policy import safe_load_yaml
+                raw = safe_load_yaml(self._path.read_text(encoding='utf-8')) or {}
                 group = (((raw.get('platforms') or {}).get('phone_events') or {})
                          .get('extra') or {}).get('group_participation') or {}
                 if 'reply_tendency' in group:

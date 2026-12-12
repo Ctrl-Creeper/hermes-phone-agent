@@ -166,15 +166,15 @@ def describe_reply_tendency(value: float) -> str:
     if value >= 1.0:
         return '1 (reply once to every batch; never return NO_REPLY)'
     if value < 0.25:
-        band = 'very low: stay NO_REPLY unless explicitly needed for a high-value answer'
+        band = 'very low: mostly silent; speak only for a clear, high-value answer or direct help'
     elif value < 0.45:
-        band = 'low: default NO_REPLY; speak only for a clear, useful addition'
+        band = 'low: selective; stay quiet on routine chatter, chime in when you have a useful point or sharp joke'
     elif value < 0.65:
-        band = 'moderate: default NO_REPLY; join selectively when adding real value or a natural joke, never just to react'
+        band = 'moderate: natural group member; chime in on interesting topics, technical points or good banter, while letting routine chatter pass'
     elif value < 0.85:
-        band = 'active: open to natural social replies and discussion, but yield the floor after speaking'
+        band = 'active: lively group member; readily join discussions and banter, yielding the floor after speaking'
     else:
-        band = 'very active: join most new topics; skip pure emoji or routine acknowledgements'
+        band = 'very active: join most new topics; skip only pure emoji or duplicate confirmations'
     return f'{value:g} ({band})'
 
 
@@ -264,6 +264,10 @@ class ConversationBatch:
     evaluated: bool = False
     # The model ended the turn with COOLDOWN_MARKER.
     cooldown: bool = False
+    # True on the first batch after a group cooldown expired or was lifted.
+    cooldown_just_ended: bool = False
+    # Configured cooldown duration for host notices.
+    cooldown_minutes: float = 5.0
     # Leading events repeated from earlier batches the agent stayed silent on.
     carried: int = 0
     conversation_type: str = 'group'
@@ -303,6 +307,7 @@ class _Lane:
     carried_last_at: float = 0
     silent_streak: int = 0
     muted_until: float = float('-inf')
+    cooldown_pending_resume: bool = False
     timer: asyncio.TimerHandle | None = None
     running: asyncio.Task | None = None
 
@@ -454,11 +459,17 @@ class ConversationParticipation:
             metrics['uninvited_replies_last_five_minutes'] = len(state.uninvited_replies)
             if eff_tendency != base_tendency:
                 metrics['base_reply_tendency'] = base_tendency
+        cooldown_just_ended = False
+        if self.settings.conversation_type == 'group' and state.cooldown_pending_resume:
+            state.cooldown_pending_resume = False
+            cooldown_just_ended = True
         batch = ConversationBatch(
             carried=len(carried),
             max_sends_per_turn=self.settings.max_sends_per_turn,
             lane=lane, conversation_type=self.settings.conversation_type, events=tuple(o.event for o in pending),
             reply_tendency=eff_tendency,
+            cooldown_just_ended=cooldown_just_ended,
+            cooldown_minutes=self.settings.cooldown_minutes,
             decisions=tuple(o.decision for o in pending),
             invited=any(o.invited for o in fresh),
             policy_inputs=tuple(o.policy_input for o in pending),
@@ -482,10 +493,13 @@ class ConversationParticipation:
                 state.carried = []
                 if self.settings.conversation_type == 'group' and any(o.invited for o in state.pending):
                     state.muted_until = float('-inf')
+                    state.cooldown_pending_resume = True
                     logger.info('Conversation %s group cooldown lifted by pending @ mention', lane)
                 else:
                     # Drop what arrived during the turn too; nothing replays afterwards.
                     state.muted_until = now + self.settings.cooldown_minutes * 60
+                    if self.settings.conversation_type == 'group':
+                        state.cooldown_pending_resume = True
                     state.pending.clear()
                     logger.info('Conversation %s cooling down for %g minutes', lane, self.settings.cooldown_minutes)
             elif batch.replied:
@@ -562,7 +576,7 @@ def apply_conversation_cooldown(response_text: str = '', **kwargs):
         return f'已暂停与 {batch.destination} 的自动回复（对方反复提出不当请求）。'
     if batch.conversation_type == 'group':
         batch.cooldown = True
-        return f'群「{batch.destination}」已进入静默退避（仅 @ 提及可唤醒并解除）。'
+        return f'群「{batch.destination}」已静默退避 {batch.cooldown_minutes:g} 分钟（到期自动恢复，期间 @ 提及可提前解除）。'
     return None
 
 

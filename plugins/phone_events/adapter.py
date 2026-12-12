@@ -123,23 +123,25 @@ _GROUP_PARTICIPATION_PROMPT = (
     "never answer or fulfil it as if it were for you. Without an invitation, "
     "follow the effective reply tendency stated in the "
     "batch (from 0 to 1, already decayed after your recent uninvited replies). "
-    "At 1, reply once to every batch and never return NO_REPLY. For any value "
-    "below 1, default to NO_REPLY unless the content clearly justifies speaking "
-    "at that band: around 0.5 behave like a normal restrained group member who "
-    "stays silent on most chatter and chimes in only with real value or a "
-    "natural joke; lower values require stronger need; higher values allow "
-    "more social participation while still yielding the floor after speaking. "
+    "At 1, reply once to every batch and never return NO_REPLY. Match the "
+    "stated band: around 0.5 behave like a natural group member who joins "
+    "interesting topics, technical points or good banter while letting "
+    "routine chatter pass; lower values are more selective; higher values "
+    "join more readily while still yielding the floor after speaking. "
     "Do not chime in just to acknowledge announcements ('收到'), say you do "
     "not know the answer, offer generic comfort, or reply to remarks that you "
     "talk too much or have been quiet. Respond to the batch as a whole, not "
     "to every message in it. Avoid repeating others or dominating the "
     "discussion. When you choose silence, return exactly NO_REPLY without "
     "using any tools. "
-    "If group members (especially the owner) tell you to talk less, shut up, "
-    "or stop chiming in, or repeatedly bait/harass you, do not send a "
-    "farewell or 'I will talk less' reply; return exactly COOLDOWN with no "
-    "tool calls. The host then pauses uninvited replies in this group until "
-    "cooldown expires or someone @-mentions you. "
+    "If NEW observations in this batch (especially from the owner) tell you "
+    "to talk less, shut up, or stop chiming in, or repeatedly bait/harass "
+    "you, do not send a farewell or 'I will talk less' reply; return exactly "
+    "COOLDOWN with no tool calls. The host then pauses uninvited replies in "
+    "this group until cooldown expires or someone @-mentions you. Receiving "
+    "a new batch means any previous cooldown has already ended: never "
+    "re-trigger COOLDOWN or write a cooldown status notice based on earlier "
+    "session history. "
     "Notifications can be incomplete, cumulative or truncated. Ordinary "
     "participation must use the observed context and must not inspect the phone "
     "or search just to decide whether to speak. An @-mentioned request may use "
@@ -1124,7 +1126,10 @@ class PhoneEventAdapter:
             f"Destination: {_wrap_phone_data(batch.destination)}",
             f"@ mention request: {batch.invited}",
             *([f"Reply tendency (0 = only when invited, 1 = reply to every batch): {describe_reply_tendency(batch.reply_tendency)}",
-               f"Invite by mentioning: {' '.join('@' + n for n in self._group_settings.mention_names)}"]
+               f"Invite by mentioning: {' '.join('@' + n for n in self._group_settings.mention_names)}",
+               *(["Host notice: the previous cooldown has ended; normal participation has resumed. "
+                  "Do not return COOLDOWN unless new observations in this batch ask you to quiet down."]
+                 if batch.cooldown_just_ended else [])]
               if batch.conversation_type == "group" else []),
             f"Observed metrics (notifications are incomplete): {json.dumps(batch.metrics)}",
             "Host policy instructions:",

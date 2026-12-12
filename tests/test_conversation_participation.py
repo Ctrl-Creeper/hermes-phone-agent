@@ -867,7 +867,7 @@ def test_cooldown_marker_is_inert_outside_a_turn_or_inside_text():
     with bind_conversation_turn(group):
         assert apply_conversation_cooldown(response_text='I will not COOLDOWN') is None
         notice = apply_conversation_cooldown(response_text='COOLDOWN')
-        assert notice and '静默退避' in notice
+        assert notice and '静默退避' in notice and '到期自动恢复' in notice
     assert batch.cooldown is False
     assert group.cooldown is True
     assert ParticipationSettings.from_config(
@@ -902,6 +902,7 @@ def test_group_cooldown_holds_uninvited_chatter_and_mention_lifts_it():
         await asyncio.wait_for(got.wait(), 1)
         got.clear()
         assert batches[1].invited is True
+        assert batches[1].cooldown_just_ended is True
         assert [e.body for e in batches[1].events] == ['Bob: ordinary chatter', 'Bob: @agent help']
         await asyncio.sleep(.01)
         # Cooldown was lifted, so subsequent uninvited chatter resumes normally.
@@ -910,6 +911,7 @@ def test_group_cooldown_holds_uninvited_chatter_and_mention_lifts_it():
         scheduler.close()
         assert len(batches) == 3
         assert batches[2].invited is False
+        assert batches[2].cooldown_just_ended is False
         assert [e.body for e in batches[2].events] == ['Carol: follow-up']
     asyncio.run(scenario())
 

@@ -22,7 +22,7 @@ from .backend import (
     PhoneBackend,
     UIElement,
 )
-from .policy import bind_event_policy as bind_event_policy, get_event_policy, get_policy
+from .policy import bind_event_policy as bind_event_policy, get_event_policy, get_policy, safe_load_yaml
 from .wechat import forget_open_chat, remember_open_chat
 from .wechat import open_chat as open_wechat_chat
 from .wechat import open_visible_chat as open_visible_wechat_chat
@@ -266,9 +266,7 @@ def _resolve_android_serial(config_path: Optional[Path] = None) -> Optional[str]
             config_path = Path.home() / ".hermes" / "config.yaml"
 
     try:
-        import yaml
-
-        raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        raw = safe_load_yaml(config_path.read_text(encoding="utf-8")) or {}
         serial = (
             raw.get("platforms", {})
             .get("phone_events", {})

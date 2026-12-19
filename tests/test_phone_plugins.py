@@ -734,9 +734,9 @@ def test_auto_inbox_can_request_one_approved_wechat_reply():
 
 
 def test_home_cleanup_ui_change_is_ignored_instead_of_starting_an_agent_turn():
-    import yaml
+    from plugins.phone_use.policy import safe_load_yaml
 
-    policy = _parse_config(yaml.safe_load(
+    policy = _parse_config(safe_load_yaml(
         (Path(__file__).parents[1] / "phone-policy.yaml").read_text(
             encoding="utf-8",
         )
@@ -751,9 +751,9 @@ def test_home_cleanup_ui_change_is_ignored_instead_of_starting_an_agent_turn():
 
 
 def test_phone_policy_ignores_internal_wechat_ui_and_clipboard_noise():
-    import yaml
+    from plugins.phone_use.policy import safe_load_yaml
 
-    policy = _parse_config(yaml.safe_load(
+    policy = _parse_config(safe_load_yaml(
         (Path(__file__).parents[1] / "phone-policy.yaml").read_text(
             encoding="utf-8",
         )

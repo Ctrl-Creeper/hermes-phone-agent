@@ -26,6 +26,17 @@ from typing import Any, Dict, FrozenSet, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
+
+def safe_load_yaml(stream: Any) -> Any:
+    """Safe-load YAML with PyYAML, or ruamel.yaml (Hermes >= 1.0 ships only ruamel)."""
+    try:
+        import yaml
+    except ImportError:
+        from ruamel.yaml import YAML
+
+        return YAML(typ="safe", pure=True).load(stream)
+    return yaml.safe_load(stream)
+
 # ── Behavior levels ────────────────────────────────────────────────
 
 BEHAVIOR_AUTO = "auto"
@@ -411,19 +422,8 @@ def load_policy(force_reload: bool = False) -> PhonePolicy:
             return _cached_policy
 
         try:
-            import yaml
-        except ImportError:
-            logger.warning(
-                "PyYAML not installed — cannot load phone-policy.yaml. "
-                "Install it: pip install pyyaml"
-            )
-            if _cached_policy is None:
-                _cached_policy = PhonePolicy(default_behavior=BEHAVIOR_REPORT)
-            return _cached_policy
-
-        try:
             with open(path, "r") as f:
-                raw = yaml.safe_load(f) or {}
+                raw = safe_load_yaml(f) or {}
             _cached_policy = _parse_config(raw)
             _cached_path = path
             _cached_mtime = mtime

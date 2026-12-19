@@ -4,6 +4,8 @@ Registers the `phone_use` tool into the `phone_use` toolset.
 Install: hermes plugins install <repo>/plugins/phone_use
 """
 
+import json
+
 from .schema import PHONE_USE_SCHEMA
 from .tool import (
     _finish_turn,
@@ -16,9 +18,53 @@ from .control import pre_gateway_dispatch
 
 
 _PHONE_TASK_TOOLS = frozenset({"phone_use", "web_search", "web_extract"})
+_BRIDGE_READ_TOOLS = frozenset({"tool_search", "tool_describe"})
+_BRIDGE_TOOLS = frozenset({"tool_search", "tool_describe", "tool_call"})
 
 
-def _guard_phone_task_tools(tool_name: str, **kwargs):
+def _unwrap_tool_call_entries(args):
+    """Parse Hermes Tool Search ``tool_call`` arguments into ``(name, args)`` pairs."""
+    if not isinstance(args, dict):
+        return None
+    raw_calls = args.get("calls")
+    if isinstance(raw_calls, str):
+        try:
+            raw_calls = json.loads(raw_calls, strict=False)
+        except (ValueError, TypeError):
+            return None
+    if isinstance(raw_calls, dict):
+        raw_calls = [raw_calls]
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return None
+    entries = []
+    for raw in raw_calls:
+        if not isinstance(raw, dict):
+            return None
+        name = raw.get("name")
+        if not isinstance(name, str):
+            return None
+        name = name.strip()
+        if not name or name in _BRIDGE_TOOLS:
+            return None
+        raw_args = raw.get("arguments")
+        if raw_args is None or (isinstance(raw_args, str) and not raw_args.strip()):
+            parsed_args = {}
+        elif isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args, strict=False)
+            except (ValueError, TypeError):
+                return None
+            if not isinstance(parsed_args, dict):
+                return None
+        elif isinstance(raw_args, dict):
+            parsed_args = raw_args
+        else:
+            return None
+        entries.append((name, parsed_args))
+    return entries
+
+
+def _guard_phone_task_tools(tool_name: str, args=None, **kwargs):
     decision = get_event_policy()
     if not (
         decision is not None
@@ -26,7 +72,19 @@ def _guard_phone_task_tools(tool_name: str, **kwargs):
         and decision.instruction_source
     ):
         return None
-    if tool_name in _PHONE_TASK_TOOLS:
+    if tool_name in _PHONE_TASK_TOOLS or tool_name in _BRIDGE_READ_TOOLS:
+        return None
+    if tool_name == "tool_call":
+        entries = _unwrap_tool_call_entries(args)
+        if entries is None:
+            return {
+                "action": "block",
+                "message": "Malformed tool_call payload in an authenticated phone task",
+            }
+        for entry_name, entry_args in entries:
+            verdict = _guard_phone_task_tools(entry_name, args=entry_args)
+            if verdict is not None:
+                return verdict
         return None
     return {
         "action": "block",

@@ -1050,6 +1050,55 @@ def test_group_prompt_guards_former_names_and_group_cooldown():
     assert 'COOLDOWN' in _GROUP_PARTICIPATION_PROMPT
 
 
+def test_tool_search_bridge_tools_are_validated_by_both_guards(monkeypatch):
+    import json
+    from plugins.phone_events.participation import (
+        ConversationBatch, bind_conversation_turn, guard_conversation_tool,
+    )
+    from plugins.phone_use import _guard_phone_task_tools
+    from plugins.phone_use import policy as policy_mod
+    from plugins.phone_use.policy import PolicyDecision
+
+    batch = ConversationBatch('A', (event('hello'),), (), False, {}, max_sends_per_turn=2)
+    with bind_conversation_turn(batch):
+        assert guard_conversation_tool('tool_search', {'queries': ['phone_use wechat reply']}) is None
+        assert guard_conversation_tool('tool_describe', {'names': ['phone_use']}) is None
+        # Authorized deferred phone_use reply passes (both dict and JSON string forms).
+        reply_entry = {'name': 'phone_use', 'arguments': {'action': 'wechat_reply', 'chat': 'Group A', 'text': 'hi'}}
+        assert guard_conversation_tool('tool_call', {'calls': [reply_entry]}) is None
+        assert guard_conversation_tool('tool_call', {'calls': json.dumps([reply_entry])}) is None
+        # Send cap is enforced across entries inside one tool_call.
+        assert guard_conversation_tool('tool_call', {'calls': [reply_entry, reply_entry]}) is None
+        assert guard_conversation_tool('tool_call', {'calls': [reply_entry, reply_entry, reply_entry]})['action'] == 'block'
+        # Unauthorized inner tools, wrong chat, uninvited web_search, nested bridge, or malformed payloads are blocked.
+        for bad_args in (
+            {},
+            {'calls': []},
+            {'calls': [{'name': 'terminal', 'arguments': {'command': 'id'}}]},
+            {'calls': [{'name': 'phone_use', 'arguments': {'action': 'wechat_reply', 'chat': 'Group B', 'text': 'hi'}}]},
+            {'calls': [{'name': 'web_search', 'arguments': {'query': 'x'}}]},
+            {'calls': [{'name': 'tool_call', 'arguments': {'calls': [reply_entry]}}]},
+            {'calls': 'not-json'},
+        ):
+            assert guard_conversation_tool('tool_call', bad_args)['action'] == 'block'
+
+    monkeypatch.setattr(policy_mod, 'get_event_policy', lambda: PolicyDecision(behavior='auto', instruction_source=True))
+    import plugins.phone_use as phone_use_pkg
+    monkeypatch.setattr(phone_use_pkg, 'get_event_policy', lambda: PolicyDecision(behavior='auto', instruction_source=True))
+    assert _guard_phone_task_tools('tool_search', args={'queries': ['phone_use']}) is None
+    assert _guard_phone_task_tools('tool_describe', args={'names': ['phone_use']}) is None
+    assert _guard_phone_task_tools('tool_call', args={'calls': [
+        {'name': 'phone_use', 'arguments': {'action': 'wechat_reply', 'chat': 'Group A', 'text': 'hi'}},
+    ]}) is None
+    assert _guard_phone_task_tools('tool_call', args={'calls': [
+        {'name': 'terminal', 'arguments': {'command': 'id'}},
+    ]})['action'] == 'block'
+    assert _guard_phone_task_tools('tool_call', args={'calls': [
+        {'name': 'tool_call', 'arguments': {'calls': []}},
+    ]})['action'] == 'block'
+    assert _guard_phone_task_tools('tool_call', args={'calls': []})['action'] == 'block'
+
+
 @pytest.mark.parametrize('limit', [0, -1, True, 2.5, '5'])
 def test_turn_send_cap_requires_a_positive_integer(limit):
     with pytest.raises(ValueError, match='max_sends_per_turn'):

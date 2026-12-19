@@ -541,11 +541,75 @@ def bind_conversation_turn(batch: ConversationBatch | None):
         _conversation_turn.reset(token)
 
 
+_BRIDGE_READ_TOOLS = frozenset({'tool_search', 'tool_describe'})
+_BRIDGE_TOOLS = frozenset({'tool_search', 'tool_describe', 'tool_call'})
+
+
+def _unwrap_tool_call_entries(args: dict[str, Any]) -> list[tuple[str, dict[str, Any]]] | None:
+    """Parse Hermes Tool Search ``tool_call`` arguments into ``(name, args)`` pairs.
+
+    Returns ``None`` on malformed payloads or nested bridge calls so guards fail closed.
+    """
+    raw_calls = args.get('calls')
+    if isinstance(raw_calls, str):
+        try:
+            raw_calls = json.loads(raw_calls, strict=False)
+        except (ValueError, TypeError):
+            return None
+    if isinstance(raw_calls, dict):
+        raw_calls = [raw_calls]
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return None
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for raw in raw_calls:
+        if not isinstance(raw, dict):
+            return None
+        name = raw.get('name')
+        if not isinstance(name, str):
+            return None
+        name = name.strip()
+        if not name or name in _BRIDGE_TOOLS:
+            return None
+        raw_args = raw.get('arguments')
+        if raw_args is None or (isinstance(raw_args, str) and not raw_args.strip()):
+            parsed_args: dict[str, Any] = {}
+        elif isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args, strict=False)
+            except (ValueError, TypeError):
+                return None
+            if not isinstance(parsed_args, dict):
+                return None
+        elif isinstance(raw_args, dict):
+            parsed_args = raw_args
+        else:
+            return None
+        entries.append((name, parsed_args))
+    return entries
+
+
 def guard_conversation_tool(tool_name: str, args: dict | None = None, **kwargs):
     batch = _conversation_turn.get()
     if batch is None:
         return None
     args = args if isinstance(args, dict) else {}
+    if tool_name in _BRIDGE_READ_TOOLS:
+        return None
+    if tool_name == 'tool_call':
+        entries = _unwrap_tool_call_entries(args)
+        if entries is None:
+            return {'action': 'block', 'message': 'Malformed tool_call payload in conversation turn.'}
+        planned_sends = 0
+        for entry_name, entry_args in entries:
+            verdict = guard_conversation_tool(entry_name, entry_args)
+            if verdict is not None:
+                return verdict
+            if entry_name == 'phone_use' and entry_args.get('action') == 'wechat_reply':
+                planned_sends += 1
+                if batch.sends + planned_sends > batch.max_sends_per_turn:
+                    return {'action': 'block', 'message': (
+                        f'This turn already sent {batch.max_sends_per_turn} messages; finish without sending more.')}
+        return None
     if tool_name in {'web_search', 'web_extract'}:
         if batch.invited:
             return None

@@ -99,8 +99,11 @@ async def check():
                                     task_id=turn_id, session_id=message.source.user_id)
 
     transport.set_message_handler(handler)
-    original_sender = tool.reply_to_wechat
+    original_sender, original_preopen = tool.reply_to_wechat, tool.preopen_wechat_chat
     tool.reply_to_wechat = send
+    # The noop screen never matches WeChat, so pre-open would spend its full
+    # navigation retries holding the device and stall the other lane's reply.
+    tool.preopen_wechat_chat = lambda *args, **kwargs: None
     def notify(chat, text, timestamp, kind='group'):
         owner._on_raw_event(PhoneEvent('notification', package='com.tencent.mm',
             title=chat, body=text, timestamp=timestamp,
@@ -145,7 +148,7 @@ async def check():
         assert all(not tool._device_operation_queue.owns(task_id) for task_id in task_ids)
     finally:
         owner._close_participation_buffers()
-        tool.reply_to_wechat = original_sender
+        tool.reply_to_wechat, tool.preopen_wechat_chat = original_sender, original_preopen
     print('real Hermes notification-only private/group participation: passed')
 
 

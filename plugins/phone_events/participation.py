@@ -551,6 +551,9 @@ def _unwrap_tool_call_entries(args: dict[str, Any]) -> list[tuple[str, dict[str,
     Returns ``None`` on malformed payloads or nested bridge calls so guards fail closed.
     """
     raw_calls = args.get('calls')
+    if raw_calls is None and 'name' in args:
+        # Hermes also accepts the legacy single shape {"name", "arguments"}.
+        raw_calls = [{'name': args.get('name'), 'arguments': args.get('arguments')}]
     if isinstance(raw_calls, str):
         try:
             raw_calls = json.loads(raw_calls, strict=False)

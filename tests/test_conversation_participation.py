@@ -1067,6 +1067,7 @@ def test_tool_search_bridge_tools_are_validated_by_both_guards(monkeypatch):
         reply_entry = {'name': 'phone_use', 'arguments': {'action': 'wechat_reply', 'chat': 'Group A', 'text': 'hi'}}
         assert guard_conversation_tool('tool_call', {'calls': [reply_entry]}) is None
         assert guard_conversation_tool('tool_call', {'calls': json.dumps([reply_entry])}) is None
+        assert guard_conversation_tool('tool_call', reply_entry) is None  # legacy single shape
         # Send cap is enforced across entries inside one tool_call.
         assert guard_conversation_tool('tool_call', {'calls': [reply_entry, reply_entry]}) is None
         assert guard_conversation_tool('tool_call', {'calls': [reply_entry, reply_entry, reply_entry]})['action'] == 'block'
@@ -1079,6 +1080,8 @@ def test_tool_search_bridge_tools_are_validated_by_both_guards(monkeypatch):
             {'calls': [{'name': 'web_search', 'arguments': {'query': 'x'}}]},
             {'calls': [{'name': 'tool_call', 'arguments': {'calls': [reply_entry]}}]},
             {'calls': 'not-json'},
+            {'name': 'terminal', 'arguments': {'command': 'id'}},
+            {'name': '', 'arguments': {}},
         ):
             assert guard_conversation_tool('tool_call', bad_args)['action'] == 'block'
 
@@ -1097,6 +1100,10 @@ def test_tool_search_bridge_tools_are_validated_by_both_guards(monkeypatch):
         {'name': 'tool_call', 'arguments': {'calls': []}},
     ]})['action'] == 'block'
     assert _guard_phone_task_tools('tool_call', args={'calls': []})['action'] == 'block'
+    assert _guard_phone_task_tools('tool_call', args={
+        'name': 'phone_use', 'arguments': '{"action": "capture"}'}) is None
+    assert _guard_phone_task_tools('tool_call', args={
+        'name': 'terminal', 'arguments': {'command': 'id'}})['action'] == 'block'
 
 
 @pytest.mark.parametrize('limit', [0, -1, True, 2.5, '5'])

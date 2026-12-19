@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, Optional
 
 from .participation import (
     ConversationBatch, ConversationParticipation, HotReplyTendency, KnownGroups, ParticipationSettings,
-    bind_conversation_turn,
+    bind_conversation_turn, describe_reply_tendency,
 )
 
 logger = logging.getLogger(__name__)
@@ -116,15 +116,32 @@ _GROUP_PARTICIPATION_PROMPT = (
     "bookkeeping, login, payment or unrelated tools. "
     "Each batch includes invitation, observed discussion pace and recent reply "
     "counts. Decide the value of speaking while composing your response in this "
-    "same turn; do not run another classifier. An @ mention asking for help deserves a "
-    "response. Without one, follow the owner's reply tendency stated in the "
-    "batch, from 0 to 1. At 1, reply once to every batch and never return "
-    "NO_REPLY. Higher values mean joining more readily, including brief social "
-    "replies and reactions; lower values mean replying only with a clearly "
-    "useful new contribution, a question to everyone or a topic about you. "
-    "Respond to the batch as a whole, not to every message in it. Avoid "
-    "repeating others or dominating the discussion. When you choose silence, "
-    "return exactly NO_REPLY without using any tools. "
+    "same turn; do not run another classifier. When the batch's @ mention "
+    "request is True, a request for help deserves a response. Only the names "
+    "under 'Invite by mentioning' are you: an @ of any other name, even one "
+    "resembling yours or a former name of yours, addresses someone else, so "
+    "never answer or fulfil it as if it were for you. Without an invitation, "
+    "follow the effective reply tendency stated in the "
+    "batch (from 0 to 1, already decayed after your recent uninvited replies). "
+    "At 1, reply once to every batch and never return NO_REPLY. Match the "
+    "stated band: around 0.5 behave like a natural group member who joins "
+    "interesting topics, technical points or good banter while letting "
+    "routine chatter pass; lower values are more selective; higher values "
+    "join more readily while still yielding the floor after speaking. "
+    "Do not chime in just to acknowledge announcements ('收到'), say you do "
+    "not know the answer, offer generic comfort, or reply to remarks that you "
+    "talk too much or have been quiet. Respond to the batch as a whole, not "
+    "to every message in it. Avoid repeating others or dominating the "
+    "discussion. When you choose silence, return exactly NO_REPLY without "
+    "using any tools. "
+    "If NEW observations in this batch (especially from the owner) tell you "
+    "to talk less, shut up, or stop chiming in, or repeatedly bait/harass "
+    "you, do not send a farewell or 'I will talk less' reply; return exactly "
+    "COOLDOWN with no tool calls. The host then pauses uninvited replies in "
+    "this group until cooldown expires or someone @-mentions you. Receiving "
+    "a new batch means any previous cooldown has already ended: never "
+    "re-trigger COOLDOWN or write a cooldown status notice based on earlier "
+    "session history. "
     "Notifications can be incomplete, cumulative or truncated. Ordinary "
     "participation must use the observed context and must not inspect the phone "
     "or search just to decide whether to speak. An @-mentioned request may use "
@@ -715,6 +732,8 @@ class PhoneEventAdapter:
         self._target_user_name = str(extra.get("telegram_user_name", "phone-agent")).strip()
         self._target_profile = str(extra.get("telegram_profile", "")).strip() or None
         self._persona_prompt = str(extra.get("persona_prompt", "")).strip()
+        self._phone_provider = str(extra.get("provider", "")).strip()
+        self._phone_model = str(extra.get("model", "")).strip()
         self._serial = str(
             extra.get("serial") or os.environ.get("ANDROID_SERIAL", "")
         ).strip() or None
@@ -1106,8 +1125,11 @@ class PhoneEventAdapter:
             f"[AUTO] [TASK_SOURCE] WeChat {batch.conversation_type} notification batch",
             f"Destination: {_wrap_phone_data(batch.destination)}",
             f"@ mention request: {batch.invited}",
-            *([f"Reply tendency (0 = only when invited, 1 = reply to every batch): {batch.reply_tendency:g}",
-               f"Invite by mentioning: {' '.join('@' + n for n in self._group_settings.mention_names)}"]
+            *([f"Reply tendency (0 = only when invited, 1 = reply to every batch): {describe_reply_tendency(batch.reply_tendency)}",
+               f"Invite by mentioning: {' '.join('@' + n for n in self._group_settings.mention_names)}",
+               *(["Host notice: the previous cooldown has ended; normal participation has resumed. "
+                  "Do not return COOLDOWN unless new observations in this batch ask you to quiet down."]
+                 if batch.cooldown_just_ended else [])]
               if batch.conversation_type == "group" else []),
             f"Observed metrics (notifications are incomplete): {json.dumps(batch.metrics)}",
             "Host policy instructions:",
@@ -1235,6 +1257,12 @@ class PhoneEventAdapter:
             return
 
         source = self._source_for_event(phone_event)
+        runner = getattr(self, "gateway_runner", None)
+        if runner is not None:
+            try:
+                self._pin_phone_model(runner, runner._session_key_for_source(source))
+            except Exception:
+                logger.exception("Could not pin phone model; using gateway default")
         message = MessageEvent(
             text=formatted,
             message_type=MessageType.TEXT,
@@ -1259,7 +1287,6 @@ class PhoneEventAdapter:
             ),
             loop,
         )
-        runner = getattr(self, "gateway_runner", None)
         if runner is not None:
             try:
                 key = runner._session_key_for_source(source)
@@ -1273,6 +1300,31 @@ class PhoneEventAdapter:
                 logger.exception("Could not track phone dispatch session")
         future.add_done_callback(self._log_dispatch_result)
         return future
+
+    def _pin_phone_model(self, runner: Any, key: str) -> None:
+        """Route phone lanes to extra.provider/extra.model via a session override."""
+        provider = getattr(self, "_phone_provider", "")
+        model = getattr(self, "_phone_model", "")
+        if not (provider and model):
+            return
+        overrides = getattr(runner, "_session_model_overrides", None)
+        if not isinstance(overrides, dict):
+            return
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+
+        runtime = resolve_runtime_provider(
+            requested=provider, target_model=model,
+        )
+        override = {"model": model}
+        override.update(
+            (k, runtime.get(k)) for k in ("provider", "api_key", "base_url", "api_mode")
+        )
+        if overrides.get(key) != override:
+            overrides[key] = override
+            # Only evict on change so an unchanged lane keeps its prompt cache.
+            evict = getattr(runner, "_evict_cached_agent", None)
+            if callable(evict):
+                evict(key)
 
     def _forget_phone_dispatch(self, future) -> None:
         with self._phone_dispatch_lock:

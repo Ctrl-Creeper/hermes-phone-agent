@@ -30,8 +30,18 @@ CARRY_SILENCE_SECONDS = 300.0
 DEFAULT_MAX_SENDS_PER_TURN = 3
 
 # Final-response marker: the agent pauses a conversation that keeps pushing
-# requests it already declined. The lane drops notifications for cooldown_minutes.
+# requests it already declined (private) or asks it to quiet down (group
+# uninvited backoff, liftable by an @ mention).
 COOLDOWN_MARKER = 'COOLDOWN'
+
+# Exponential decay applied to uninvited group reply_tendency per recent
+# uninvited reply (within 5 minutes) so the first chime-in is fast but the
+# agent naturally yields the floor afterwards.
+UNINVITED_REPLY_DECAY = 0.45
+
+# Upper multiplier on quiet_seconds when accumulating context across
+# consecutive uninvited NO_REPLY turns (still capped by max_wait_seconds).
+MAX_SILENT_QUIET_MULTIPLIER = 8
 
 _UNREAD_PREFIX = re.compile(r'^\[\d+(?:条)?\]')
 # Muted WeChat groups may replace the original @ token with this system notice.
@@ -142,6 +152,32 @@ def _parse_reply_tendency(raw: Any, label: str, conversation_type: str):
     return _tendency_value(raw, label), ()
 
 
+def effective_reply_tendency(base: float, recent_uninvited_replies: int) -> float:
+    """Decay mid-range uninvited tendency after recent uninvited replies."""
+    if base <= 0.0 or base >= 1.0 or recent_uninvited_replies <= 0:
+        return float(base)
+    return round(base * (UNINVITED_REPLY_DECAY ** recent_uninvited_replies), 2)
+
+
+def describe_reply_tendency(value: float) -> str:
+    """Map 0..1 reply tendency to calibrated behavioral anchors."""
+    if value <= 0.0:
+        return '0 (invite-only)'
+    if value >= 1.0:
+        return '1 (reply once to every batch; never return NO_REPLY)'
+    if value < 0.25:
+        band = 'very low: mostly silent; speak only for a clear, high-value answer or direct help'
+    elif value < 0.45:
+        band = 'low: selective; stay quiet on routine chatter, chime in when you have a useful point or sharp joke'
+    elif value < 0.65:
+        band = 'moderate: natural group member; chime in on interesting topics, technical points or good banter, while letting routine chatter pass'
+    elif value < 0.85:
+        band = 'active: lively group member; readily join discussions and banter, yielding the floor after speaking'
+    else:
+        band = 'very active: join most new topics; skip only pure emoji or duplicate confirmations'
+    return f'{value:g} ({band})'
+
+
 class KnownGroups:
     """WeChat chat titles seen as groups, persisted across restarts.
 
@@ -231,6 +267,10 @@ class ConversationBatch:
     evaluated: bool = False
     # The model ended the turn with COOLDOWN_MARKER.
     cooldown: bool = False
+    # True on the first batch after a group cooldown expired or was lifted.
+    cooldown_just_ended: bool = False
+    # Configured cooldown duration for host notices.
+    cooldown_minutes: float = 5.0
     # Leading events repeated from earlier batches the agent stayed silent on.
     carried: int = 0
     conversation_type: str = 'group'
@@ -261,13 +301,16 @@ class _Lane:
     previous_lines: list[str] = field(default_factory=list)
     arrivals: deque[float] = field(default_factory=lambda: deque(maxlen=512))
     replies: deque[float] = field(default_factory=lambda: deque(maxlen=128))
+    uninvited_replies: deque[float] = field(default_factory=lambda: deque(maxlen=128))
     first_at: float = 0
     last_at: float = 0
     last_completed: float = float('-inf')
     omitted: int = 0
     carried: list[_Observation] = field(default_factory=list)
     carried_last_at: float = 0
+    silent_streak: int = 0
     muted_until: float = float('-inf')
+    cooldown_pending_resume: bool = False
     timer: asyncio.TimerHandle | None = None
     running: asyncio.Task | None = None
 
@@ -331,18 +374,25 @@ class ConversationParticipation:
         state.previous_lines = lines
         if not delta:
             return True
-        if loop.time() < state.muted_until:
-            logger.info('Conversation %s is cooling down; notification dropped', lane)
-            return True
+        now = loop.time()
         # WeChat prefixes unread counts ('[5]Name: text'); they are not message content.
         new_body = '\n'.join(_UNREAD_PREFIX.sub('', line) for line in delta)
         invited = self.settings.is_invited(new_body)
+        if now < state.muted_until:
+            if self.settings.conversation_type == 'private':
+                logger.info('Conversation %s is cooling down; notification dropped', lane)
+                return True
+            if invited:
+                state.muted_until = float('-inf')
+                state.silent_streak = 0
+                logger.info('Conversation %s uninvited cooldown lifted by @ mention', lane)
         observed = replace(event, body=truncate_notification_body(
             redact_sensitive(new_body, enable_otp=self._redact_otp)), meta=dict(event.meta))
-        now = loop.time()
         state.arrivals.append(now)
         if not state.pending:
             state.first_at = now
+            if state.silent_streak and now - state.carried_last_at > CARRY_SILENCE_SECONDS:
+                state.silent_streak = 0
         state.last_at = now
         state.pending.append(_Observation(observed, decision, invited, policy_input, now))
         if len(state.pending) > self.settings.max_messages:
@@ -359,17 +409,24 @@ class ConversationParticipation:
         if self._closed or state.running is not None or not state.pending:
             return
         loop = asyncio.get_running_loop()
+        now = loop.time()
         invited = any(observation.invited for observation in state.pending)
-        if (not invited and self.settings.conversation_type == 'group'
-                and self._tendency(state.title) <= 0):
-            return  # Hold uninvited chatter (bounded by max_messages) as context for the next invitation.
+        if not invited and self.settings.conversation_type == 'group':
+            if now < state.muted_until or self._tendency(state.title) <= 0:
+                return  # Hold uninvited chatter (bounded by max_messages) as context for the next invitation.
         if invited and self.settings.conversation_type == 'group':
             due = min(state.first_at + .25, state.last_at + self.settings.quiet_seconds)
         else:
+            quiet = self.settings.quiet_seconds
+            if self.settings.conversation_type == 'group' and state.silent_streak > 0:
+                quiet = min(
+                    self.settings.max_wait_seconds,
+                    quiet * min(MAX_SILENT_QUIET_MULTIPLIER, 2 ** state.silent_streak),
+                )
             due = max(min(state.first_at + self.settings.max_wait_seconds,
-                          state.last_at + self.settings.quiet_seconds),
+                          state.last_at + quiet),
                       state.last_completed + self.settings.min_interval_seconds)
-        state.timer = loop.call_later(max(0, due - loop.time()), self._start, lane)
+        state.timer = loop.call_later(max(0, due - now), self._start, lane)
 
     def _start(self, lane: str) -> None:
         state = self._lanes[lane]
@@ -377,31 +434,49 @@ class ConversationParticipation:
         if self._closed or state.running is not None or not state.pending:
             return
         now = asyncio.get_running_loop().time()
-        for times in (state.arrivals, state.replies):
+        for times in (state.arrivals, state.replies, state.uninvited_replies):
             while times and times[0] < now - 300:
                 times.popleft()
         fresh, state.pending = state.pending, []
         if state.carried and state.first_at - state.carried_last_at > CARRY_SILENCE_SECONDS:
             state.carried = []
+            state.silent_streak = 0
         budget = max(0, self.settings.max_messages - len(fresh))
         carried = state.carried[-budget:] if budget else []  # [-0:] would keep everything
         state.carried = []
         pending = carried + fresh
+        base_tendency = self._tendency(state.title)
+        eff_tendency = (
+            effective_reply_tendency(base_tendency, len(state.uninvited_replies))
+            if self.settings.conversation_type == 'group'
+            else base_tendency
+        )
+        metrics: dict[str, Any] = {
+            'observed_notifications': len(fresh),
+            'notifications_last_minute': sum(t >= now - 60 for t in state.arrivals),
+            'seconds_since_last_notification': round(now - state.last_at, 2),
+            'replies_last_five_minutes': len(state.replies),
+            'omitted_notifications': state.omitted,
+        }
+        if self.settings.conversation_type == 'group':
+            metrics['uninvited_replies_last_five_minutes'] = len(state.uninvited_replies)
+            if eff_tendency != base_tendency:
+                metrics['base_reply_tendency'] = base_tendency
+        cooldown_just_ended = False
+        if self.settings.conversation_type == 'group' and state.cooldown_pending_resume:
+            state.cooldown_pending_resume = False
+            cooldown_just_ended = True
         batch = ConversationBatch(
             carried=len(carried),
             max_sends_per_turn=self.settings.max_sends_per_turn,
             lane=lane, conversation_type=self.settings.conversation_type, events=tuple(o.event for o in pending),
-            reply_tendency=self._tendency(state.title),
+            reply_tendency=eff_tendency,
+            cooldown_just_ended=cooldown_just_ended,
+            cooldown_minutes=self.settings.cooldown_minutes,
             decisions=tuple(o.decision for o in pending),
             invited=any(o.invited for o in fresh),
             policy_inputs=tuple(o.policy_input for o in pending),
-            metrics={
-                'observed_notifications': len(fresh),
-                'notifications_last_minute': sum(t >= now - 60 for t in state.arrivals),
-                'seconds_since_last_notification': round(now - state.last_at, 2),
-                'replies_last_five_minutes': len(state.replies),
-                'omitted_notifications': state.omitted,
-            },
+            metrics=metrics,
         )
         state.omitted = 0
         state.running = asyncio.create_task(self._run(lane, state, batch, pending))
@@ -417,17 +492,32 @@ class ConversationParticipation:
             now = asyncio.get_running_loop().time()
             state.last_completed = now
             if batch.cooldown:
-                # Drop what arrived during the turn too; nothing replays afterwards.
-                state.muted_until = now + self.settings.cooldown_minutes * 60
-                state.pending.clear()
+                state.silent_streak = 0
                 state.carried = []
-                logger.info('Conversation %s cooling down for %g minutes', lane, self.settings.cooldown_minutes)
+                if self.settings.conversation_type == 'group' and any(o.invited for o in state.pending):
+                    state.muted_until = float('-inf')
+                    state.cooldown_pending_resume = True
+                    logger.info('Conversation %s group cooldown lifted by pending @ mention', lane)
+                else:
+                    # Drop what arrived during the turn too; nothing replays afterwards.
+                    state.muted_until = now + self.settings.cooldown_minutes * 60
+                    if self.settings.conversation_type == 'group':
+                        state.cooldown_pending_resume = True
+                    state.pending.clear()
+                    logger.info('Conversation %s cooling down for %g minutes', lane, self.settings.cooldown_minutes)
             elif batch.replied:
                 state.replies.append(now)
+                if not batch.invited:
+                    state.uninvited_replies.append(now)
+                state.silent_streak = 0
             elif batch.evaluated and not self._closed:
                 # Silence keeps the discussion open: re-offer it with what comes next.
                 state.carried = list(observations)[-self.settings.max_messages:]
                 state.carried_last_at = observations[-1].at if observations else now
+                if self.settings.conversation_type == 'group' and not batch.invited:
+                    state.silent_streak += 1
+                else:
+                    state.silent_streak = 0
             state.running = None
             self._schedule(lane, state)
 
@@ -454,11 +544,78 @@ def bind_conversation_turn(batch: ConversationBatch | None):
         _conversation_turn.reset(token)
 
 
+_BRIDGE_READ_TOOLS = frozenset({'tool_search', 'tool_describe'})
+_BRIDGE_TOOLS = frozenset({'tool_search', 'tool_describe', 'tool_call'})
+
+
+def _unwrap_tool_call_entries(args: dict[str, Any]) -> list[tuple[str, dict[str, Any]]] | None:
+    """Parse Hermes Tool Search ``tool_call`` arguments into ``(name, args)`` pairs.
+
+    Returns ``None`` on malformed payloads or nested bridge calls so guards fail closed.
+    """
+    raw_calls = args.get('calls')
+    if raw_calls is None and 'name' in args:
+        # Hermes also accepts the legacy single shape {"name", "arguments"}.
+        raw_calls = [{'name': args.get('name'), 'arguments': args.get('arguments')}]
+    if isinstance(raw_calls, str):
+        try:
+            raw_calls = json.loads(raw_calls, strict=False)
+        except (ValueError, TypeError):
+            return None
+    if isinstance(raw_calls, dict):
+        raw_calls = [raw_calls]
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return None
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for raw in raw_calls:
+        if not isinstance(raw, dict):
+            return None
+        name = raw.get('name')
+        if not isinstance(name, str):
+            return None
+        name = name.strip()
+        if not name or name in _BRIDGE_TOOLS:
+            return None
+        raw_args = raw.get('arguments')
+        if raw_args is None or (isinstance(raw_args, str) and not raw_args.strip()):
+            parsed_args: dict[str, Any] = {}
+        elif isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args, strict=False)
+            except (ValueError, TypeError):
+                return None
+            if not isinstance(parsed_args, dict):
+                return None
+        elif isinstance(raw_args, dict):
+            parsed_args = raw_args
+        else:
+            return None
+        entries.append((name, parsed_args))
+    return entries
+
+
 def guard_conversation_tool(tool_name: str, args: dict | None = None, **kwargs):
     batch = _conversation_turn.get()
     if batch is None:
         return None
     args = args if isinstance(args, dict) else {}
+    if tool_name in _BRIDGE_READ_TOOLS:
+        return None
+    if tool_name == 'tool_call':
+        entries = _unwrap_tool_call_entries(args)
+        if entries is None:
+            return {'action': 'block', 'message': 'Malformed tool_call payload in conversation turn.'}
+        planned_sends = 0
+        for entry_name, entry_args in entries:
+            verdict = guard_conversation_tool(entry_name, entry_args)
+            if verdict is not None:
+                return verdict
+            if entry_name == 'phone_use' and entry_args.get('action') == 'wechat_reply':
+                planned_sends += 1
+                if batch.sends + planned_sends > batch.max_sends_per_turn:
+                    return {'action': 'block', 'message': (
+                        f'This turn already sent {batch.max_sends_per_turn} messages; finish without sending more.')}
+        return None
     if tool_name in {'web_search', 'web_extract'}:
         if batch.invited:
             return None
@@ -482,12 +639,15 @@ def guard_conversation_tool(tool_name: str, args: dict | None = None, **kwargs):
 def apply_conversation_cooldown(response_text: str = '', **kwargs):
     """Turn a final COOLDOWN marker into a lane cooldown and an owner notice."""
     batch = _conversation_turn.get()
-    # Private only: in a group, injected text could mute everyone's conversation.
-    if (batch is None or batch.conversation_type != 'private'
-            or (response_text or '').strip() != COOLDOWN_MARKER):
+    if batch is None or (response_text or '').strip() != COOLDOWN_MARKER:
         return None
-    batch.cooldown = True
-    return f'已暂停与 {batch.destination} 的自动回复（对方反复提出不当请求）。'
+    if batch.conversation_type == 'private':
+        batch.cooldown = True
+        return f'已暂停与 {batch.destination} 的自动回复（对方反复提出不当请求）。'
+    if batch.conversation_type == 'group':
+        batch.cooldown = True
+        return f'群「{batch.destination}」已静默退避 {batch.cooldown_minutes:g} 分钟（到期自动恢复，期间 @ 提及可提前解除）。'
+    return None
 
 
 def record_conversation_reply(tool_name: str, args: dict | None = None, result: Any = None, **kwargs):

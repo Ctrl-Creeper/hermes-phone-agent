@@ -420,18 +420,8 @@ class _Line:
     bounds: tuple[int, int, int, int]
 
 
-def _quoted_messages(capture: CaptureResult) -> list[dict]:
-    """Quote boxes with the message above them, top to bottom.
-
-    WeChat draws ``sender：text`` (at most two lines) in a grey box just under
-    the quoting bubble: nearer than the next bubble, farther than a wrapped
-    line, and starting slightly left of the bubble's text. A quoted picture is
-    only ``sender：`` beside a thumbnail, so its quoted_text is empty.
-    ponytail: judged from OCR positions, for incoming text messages at the
-    default font size; the box colour would be firmer but needs an image library.
-    """
-    entry = next((e for e in capture.elements if e.class_name == "host.ocr.MessageInput"), None)
-    limit = entry.bounds[1] if entry else capture.height
+def _chat_rows(capture: CaptureResult, limit: float) -> list[_Line]:
+    """Text rows of the conversation above *limit*, top to bottom."""
     lines: list[_Line] = []
     for e in sorted(capture.elements, key=lambda e: (e.bounds[1], e.bounds[0])):
         text, (left, top, right, bottom) = (e.text or "").strip(), e.bounds
@@ -448,6 +438,22 @@ def _quoted_messages(capture: CaptureResult) -> list[dict]:
             left, top = min(left, before.bounds[0]), min(top, before.bounds[1])
             right, bottom = max(right, before.bounds[2]), max(bottom, before.bounds[3])
         lines.append(_Line(text, (left, top, right, bottom)))
+    return lines
+
+
+def _quoted_messages(capture: CaptureResult) -> list[dict]:
+    """Quote boxes with the message above them, top to bottom.
+
+    WeChat draws ``sender：text`` (at most two lines) in a grey box just under
+    the quoting bubble: nearer than the next bubble, farther than a wrapped
+    line, and starting slightly left of the bubble's text. A quoted picture is
+    only ``sender：`` beside a thumbnail, so its quoted_text is empty.
+    ponytail: judged from OCR positions, for incoming text messages at the
+    default font size; the box colour would be firmer but needs an image library.
+    """
+    entry = next((e for e in capture.elements if e.class_name == "host.ocr.MessageInput"), None)
+    limit = entry.bounds[1] if entry else capture.height
+    lines = _chat_rows(capture, limit)
 
     def wraps(upper, lower) -> bool:
         return (lower.bounds[1] - upper.bounds[3] <= capture.height * 0.01

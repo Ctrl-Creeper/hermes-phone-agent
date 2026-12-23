@@ -213,6 +213,8 @@ _PARTICIPATION_PROMPTS = {
 }
 
 _WECHAT_PACKAGE = "com.tencent.mm"
+# Stops the agent from ever talking to its own misread screen in a loop.
+_MAX_RECOVERIES_IN_A_ROW = 5
 _NOTIFICATION_COUNT_SUFFIX = re.compile(
     r"\s*[\(\[（【]\s*\d+\s*(?:new\s+)?(?:messages?|条(?:新)?消息|則(?:新)?訊息)?\s*[\)\]）】]\s*$",
     re.IGNORECASE,
@@ -621,7 +623,7 @@ async def _dispatch_with_event_policy(
                     await _wait_phone_session(telegram_adapter, key)
             finally:
                 if preopen is not None:
-                    await asyncio.to_thread(preopen.finish)
+                    batch.missed = await asyncio.to_thread(preopen.finish) or ""
         return
 
     # Synchronous adapters (including older integrations) finish on return.
@@ -1145,6 +1147,9 @@ class PhoneEventAdapter:
             f"Observed metrics (notifications are incomplete): {json.dumps(batch.metrics)}",
             "Host policy instructions:",
             *dict.fromkeys(d.notes for d in decisions if d.notes),
+            *(["Host notice: some new observations were read from the chat screen because they "
+               "arrived while you had it open. If your last reply already covers them, return NO_REPLY."]
+              if any(e.meta.get("_recovered") for e in batch.events[batch.carried:]) else []),
             *rows,
         ))
         event = replace(last, meta={**last.meta, "_participation_batch": batch})
@@ -1152,6 +1157,34 @@ class PhoneEventAdapter:
         if future is not None:
             await asyncio.wrap_future(future)
             batch.evaluated = True
+            self._recover_missed(batch)
+
+    def _recover_missed(self, batch: ConversationBatch) -> None:
+        """Feed messages WeChat never notified about through the normal event path."""
+        if not batch.missed:
+            return
+        try:
+            from hermes_plugins.phone_use.wechat_missed import without_text
+        except ImportError:
+            from plugins.phone_use.wechat_missed import without_text
+        last = batch.events[-1]
+        recovered = last.meta.get("_recovered", 0)
+        if recovered >= _MAX_RECOVERIES_IN_A_ROW:
+            logger.warning("Not recovering more on-screen messages without a real notification")
+            return
+        kind = batch.conversation_type
+        rows = batch.missed.splitlines()
+        waiting = getattr(self, f"_{kind}_participation").waiting_text(batch.lane)
+        for text in waiting.splitlines():
+            # The chat can be notified just before it opens or after it closes.
+            rows = [rows[i] for i in without_text(rows, _WECHAT_SENDER_PREFIX.sub("", text))]
+        body = "\n".join(rows)
+        # Uninvited group chatter is context at best, not worth another turn.
+        if not body or (kind == "group" and not self._group_settings.is_invited(body)):
+            return
+        self._on_raw_event(replace(
+            last, title=batch.policy_inputs[-1]["title"], body=body, timestamp=time.time(),
+            meta={**last.meta, "_recovered": recovered + 1}))
 
     def _telegram_dispatch_target(self):
         from gateway.config import Platform

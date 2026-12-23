@@ -412,6 +412,9 @@ def _oldest_visible_time(lines: list[str], now: datetime) -> Optional[datetime]:
 
 _FOLDED_END = re.compile(r"(?:\.{2,}|…+)$")
 _PREVIEW_PAGES = 6
+# Tapping these opens something else than a preview: "[Link] …" cards, and links
+# or phone numbers in a message laid out to imitate a quote box.
+_NEVER_TAP = re.compile(r"^\s*[\[【［]|://|www\.|[a-z0-9-]\.[a-z]{2,}|\d{7,}", re.I)
 
 
 @dataclass(frozen=True)
@@ -557,10 +560,14 @@ def _expand_quote(backend: PhoneBackend, quote: dict, chat_capture: CaptureResul
             return (value.current_package == "com.tencent.mm"
                     and "textpreviewui" in (value.current_activity or "").casefold())
 
-        x, y = quote["center"]
         page, lines = chat_capture, []
-        if backend.tap(x=x, y=y).ok:
-            for _ in range(4):
+        for attempt in range(2):
+            x, y = quote["center"]
+            if not backend.tap(x=x, y=y).ok:
+                break
+            for poll in range(4):
+                if poll == 2 and not attempt and not opened:
+                    break
                 backend.wait(0.4)
                 page = backend.capture(mode="hierarchy")
                 if page.current_package != "com.tencent.mm":
@@ -574,6 +581,15 @@ def _expand_quote(backend: PhoneBackend, quote: dict, chat_capture: CaptureResul
                     # The activity switches before the preview has painted.
                     if lines or not previewing(page):
                         break
+            # WeChat can ignore a tap, or still be moving, right after a chat
+            # opens. Tap once more, where the same quote is now.
+            again = [] if opened or not _verified_chat(page, chat) else [
+                q for q in _quoted_messages(page)
+                if (q["message"], q["quoted_sender"]) == (quote["message"], quote["quoted_sender"])
+                and _similar(q["quoted_text"], quote["quoted_text"]) >= 0.8]
+            if not again:
+                break
+            quote["center"] = again[-1]["center"]
 
         wanted = re.sub(r"\W", "", quote["quoted_text"])[:24]
         shown = re.sub(r"\W", "", "".join(e.text for e in lines))[:len(wanted)]
@@ -786,9 +802,8 @@ def collect_context(
                     break
 
         page_quotes = _quoted_messages(current)
-        # A quoted link, file or mini program ("[Link] …") would open that instead.
         # Only the newest quote is opened: each preview costs several seconds.
-        folded = [q for q in page_quotes[-1:] if not q["complete"] and not q["quoted_text"].startswith("[")]
+        folded = [q for q in page_quotes[-1:] if not q["complete"] and not _NEVER_TAP.search(q["quoted_text"])]
         keys = [(q["message"], q["quoted_sender"], q["quoted_text"]) for q in page_quotes]
         if expand_quote and page_index == 0 and folded:
             try:
@@ -796,7 +811,11 @@ def collect_context(
             except ImageRecoveryError as exc:
                 return ActionResult(ok=False, action="wechat_collect_context", message=str(exc),
                                     meta={"stop_reason": "quote_recovery_failed", "chat_restored": False})
-            if image:
+            # Unlike text, a picture cannot be matched with its quote, so the box
+            # must still be where it was tapped.
+            if image and any((q["message"], q["quoted_sender"]) == keys[-1][:2]
+                             and abs(q["center"][1] - folded[-1]["center"][1]) <= 20
+                             for q in _quoted_messages(current)):
                 screenshots.append(image)
                 image_analysis.append({"image_index": len(screenshots), "source": "quoted_image",
                                        **analyze_image(image)})

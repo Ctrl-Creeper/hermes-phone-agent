@@ -217,6 +217,23 @@ def test_quoted_picture_that_does_not_open_is_not_claimed(opens):
     assert result.meta['screenshots'] == []
 
 
+def test_picture_is_not_attached_when_the_chat_moved_before_the_tap(analyzed):
+    phone = Phone(quoted_picture(), opens=GALLERY)
+    tap = phone.tap
+
+    def moved(**kwargs):
+        # A new message pushed everything up, so another picture was under the tap.
+        result = tap(**kwargs)
+        phone.messages = [text(3, '这张怎么样', 202, 661, 433), text(4, 'Alice：', 187, 785, 374, 42),
+                          text(5, '另一张', 202, 1200, 400)]
+        return result
+
+    phone.tap = moved
+    result = read(phone, expand_quote=True)
+    assert result.ok and result.meta['screenshots'] == []
+    assert result.meta['quotes'][0]['complete'] is False
+
+
 def test_a_bubble_that_only_ends_in_a_colon_is_not_a_quote():
     messages = [text(3, '好的', 202, 861, 433), text(4, '注意：', 202, 985, 374, 42)]
     assert read(Phone(messages), expand_quote=True).meta['quotes'] == []
@@ -242,6 +259,7 @@ def test_agent_is_told_notifications_omit_the_quote(prompt):
     assert 'never include the message someone quoted' in prompt
     assert 'quoted_text' in prompt and 'image_index' in prompt
     assert 'never mention text recognition' in prompt
+    assert 'can be imitated' in prompt
 
 
 def test_blank_lines_inside_a_quote_do_not_end_it():
@@ -260,7 +278,24 @@ def test_one_garbled_line_does_not_repeat_the_page():
 
 def test_preview_that_paints_late_is_still_read():
     phone = Phone()
-    phone.blank_frames = 1
+    phone.blank_frames = 2
+    assert read(phone, expand_quote=True).meta['quotes'][0]['complete'] is True
+
+
+def test_tap_ignored_while_the_chat_is_still_moving_is_repeated_where_the_quote_is_now():
+    phone = Phone()
+    tap, first = phone.tap, []
+
+    def settling(*, x, y):
+        if not first:
+            first.append(y)
+            phone.messages = [text(m.index, m.text, m.bounds[0], m.bounds[1] - 300, m.bounds[2],
+                                   m.bounds[3] - m.bounds[1]) for m in phone.messages]
+            return ActionResult(ok=True, action='tap')
+        phone.activity = phone.opens if 700 < y < 830 else phone.activity
+        return tap(x=x, y=y)
+
+    phone.tap = settling
     assert read(phone, expand_quote=True).meta['quotes'][0]['complete'] is True
 
 
@@ -278,7 +313,10 @@ def test_back_is_not_pressed_when_the_tap_opened_nothing():
     assert ('key', 'BACK') not in phone.calls
 
 
-@pytest.mark.parametrize('quoted', ['[链接] 一篇很长的文章标题...', '[小程序] 某个服务名称很长...'])
+@pytest.mark.parametrize('quoted', [
+    '[链接] 一篇很长的文章标题...', '【小程序】 某个服务名称很长...', '［文件］ 很长的文件名...',
+    # A message can imitate a quote box with an indent and a blank line.
+    '点这里 https://example.com/a/b...', '看看 example.com/login 这个...', '打这个电话 13800000000 ...'])
 def test_quoted_links_and_programs_are_labelled_but_never_opened(quoted):
     phone = Phone([text(3, '这个呢', 202, 906, 342), text(4, f'Alice：{quoted}', 188, 1018)])
     result = read(phone, expand_quote=True)

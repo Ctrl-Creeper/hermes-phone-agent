@@ -217,6 +217,62 @@ def test_same_activity_image_overlay_returns_pixels_and_restores_chat():
     assert phone.gestures == ['tap', 'BACK']
 
 
+class FullscreenImagePhone(ImageWorkflowPhone):
+    """Viewer inside LauncherUI without a Full Image button; Android hides the status bar."""
+
+    def __init__(self, *args, text=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.text = text
+
+    def capture(self, mode):
+        capture = super().capture(mode)
+        capture.status_bar_visible = self.screen != 'preview'
+        if self.screen == 'preview':
+            capture.current_activity = 'ChatUI'
+            capture.elements = [] if mode == 'screenshot' else list(self.text)
+        return capture
+
+
+# A photographed chat: its text reads as this chat's title bar and composer.
+_PICTURE_OF_CHAT = (
+    UIElement(1, 'host.ocr.Text', text='Example', bounds=(400, 80, 680, 150)),
+    UIElement(2, 'host.ocr.MessageInput', text='[WeChat message input]', bounds=(110, 2165, 720, 2325)),
+)
+
+
+@pytest.mark.parametrize('text', [(), _PICTURE_OF_CHAT, _PICTURE_OF_CHAT[1:]])
+def test_fullscreen_viewer_without_toolbar_label_is_read_and_closed(text):
+    phone = FullscreenImagePhone(text=text)
+    phone.page = 1
+    result = collect_context(phone, 'Example', max_pages=1, max_images=1)
+    assert result.ok, result.message
+    assert result.meta['screenshots'] == [phone.encoded]
+    assert result.meta['chat_restored'] is True
+    assert phone.gestures == ['tap', 'BACK']
+
+
+def test_viewer_that_does_not_close_stops_even_if_the_picture_shows_the_chat():
+    phone = FullscreenImagePhone(back='noop', text=_PICTURE_OF_CHAT)
+    phone.page = 1
+    result = collect_context(phone, 'Example', max_pages=1, max_images=1)
+    assert not result.ok
+    assert result.meta['stop_reason'] == 'image_recovery_failed'
+    assert phone.gestures == ['tap', 'BACK']
+
+
+def test_hidden_status_bar_is_no_evidence_when_the_chat_hides_it_too():
+    class Phone(FullscreenImagePhone):
+        def capture(self, mode):
+            capture = super().capture(mode)
+            capture.status_bar_visible = False
+            return capture
+
+    phone = Phone()
+    phone.page = 1
+    assert not collect_context(phone, 'Example', max_pages=1, max_images=1).ok
+    assert phone.gestures == ['tap']
+
+
 def test_same_activity_other_chat_is_not_backed_out_after_image_preview():
     class Phone(SameActivityImagePhone):
         def capture(self, mode):

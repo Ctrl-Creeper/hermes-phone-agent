@@ -254,8 +254,19 @@ def _wait_for_chat_header(backend: PhoneBackend, capture: CaptureResult,
 
 def _open_image_bubble(
     backend: PhoneBackend, element: object, *, chat: str, chat_activity: str = "",
+    chat_status_bar: Optional[bool] = None,
 ) -> tuple[Optional[str], CaptureResult]:
     """Inspect one candidate and verify recovery, even after transport errors."""
+    def fullscreen_viewer(value: CaptureResult) -> bool:
+        # The viewer hides the status bar that the chat was showing. Unlike its
+        # toolbar labels, that cannot be imitated by text inside the picture.
+        return (chat_status_bar is True and value.status_bar_visible is False
+                and value.current_package == "com.tencent.mm"
+                and value.current_activity == chat_activity)
+
+    def back_in_chat(value: CaptureResult) -> bool:
+        return _verified_chat(value, chat) and not fullscreen_viewer(value)
+
     image = None
     same_activity_viewer = False
     try:
@@ -274,7 +285,7 @@ def _open_image_bubble(
                         image = preview.png_b64
                         break
                 elif (preview.current_activity == chat_activity
-                      and _same_activity_image_preview(preview)):
+                      and (fullscreen_viewer(preview) or _same_activity_image_preview(preview))):
                     image = preview.png_b64
                     same_activity_viewer = True
                     break
@@ -285,21 +296,23 @@ def _open_image_bubble(
         logger.warning("WeChat image inspection failed; checking recovery", exc_info=True)
 
     try:
-        restored = _wait_for_chat_header(
-            backend, backend.capture(mode="image_hierarchy"), chat, "image_hierarchy")
-        if not _verified_chat(restored, chat):
+        restored = backend.capture(mode="image_hierarchy")
+        if not fullscreen_viewer(restored):
+            restored = _wait_for_chat_header(backend, restored, chat, "image_hierarchy")
+        if not back_in_chat(restored):
             # Do not send BACK to another app or another conversation. Only
             # reverse the observed in-WeChat transition caused by this tap.
             if (restored.current_package != "com.tencent.mm"
                     or not restored.current_activity
                     or (restored.current_activity == chat_activity
+                        and not fullscreen_viewer(restored)
                         and not (same_activity_viewer and not _has_message_input(restored)))):
                 raise ImageRecoveryError("Image inspection left the expected chat")
             backend.keyevent("BACK")
             for _ in range(3):
                 backend.wait(0.15)
                 restored = backend.capture(mode="image_hierarchy")
-                if _verified_chat(restored, chat):
+                if back_in_chat(restored):
                     break
             else:
                 raise ImageRecoveryError("BACK did not restore the original chat")
@@ -507,6 +520,7 @@ def collect_context(
                         image, current = _open_image_bubble(
                             backend, image_element, chat=resolved_chat,
                             chat_activity=current.current_activity,
+                            chat_status_bar=current.status_bar_visible,
                         )
                     except ImageRecoveryError as exc:
                         return ActionResult(ok=False, action="wechat_collect_context", message=str(exc),

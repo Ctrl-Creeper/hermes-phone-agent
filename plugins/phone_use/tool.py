@@ -23,7 +23,7 @@ from .backend import (
     UIElement,
 )
 from .policy import bind_event_policy as bind_event_policy, get_event_policy, get_policy, safe_load_yaml
-from .wechat import forget_open_chat, remember_open_chat
+from .wechat import _chat_is_open, _normalize_chat_title, forget_open_chat, remember_open_chat
 from .wechat import open_chat as open_wechat_chat
 from .wechat import open_visible_chat as open_visible_wechat_chat
 from .wechat import reply as reply_to_wechat
@@ -33,6 +33,7 @@ from .adb_backend import read_attachment
 from .wechat import search_history
 from .wechat import favorite_message
 from .wechat_context import collect_context as collect_wechat_context
+from .wechat_missed import missed_text
 from .pause import PhonePaused, pause_gate
 
 logger = logging.getLogger(__name__)
@@ -744,8 +745,8 @@ def _durable_wechat_reply(backend, args, identity: str) -> str:
             # The trusted-auto turn retains the device and runs its own
             # end-of-turn Home cleanup, so skip the per-reply HOME that would
             # otherwise force a re-navigation before the next action.
-            result = reply_to_wechat(backend, chat, text, on_delivery=receipt.record,
-                                     return_home=False, **quote_options)
+            result = _send_wechat_reply(backend, chat, text, on_delivery=receipt.record,
+                                        return_home=False, **quote_options)
         except Exception as exc:
             state = receipt.state
             if state == "prepared":
@@ -1043,7 +1044,7 @@ def _dispatch(backend: PhoneBackend, action: str, args: Dict[str, Any]) -> Any:
         quote_options = {key: args[key] for key in (
             'quote_text', 'quote_sender', 'quote_context', 'quote_max_pages',
         ) if key in args}
-        res = reply_to_wechat(backend, chat, text, **quote_options)
+        res = _send_wechat_reply(backend, chat, text, **quote_options)
         logger.info(
             "wechat_reply outcome: ok=%s chat=%r detail=%s",
             res.ok,
@@ -1069,6 +1070,7 @@ def _dispatch(backend: PhoneBackend, action: str, args: Dict[str, Any]) -> Any:
             max_images=int(args.get("max_images", 3)),
             transcribe_voice=args.get("transcribe_voice", False) is True,
             max_voice=int(args.get("max_voice", 3)),
+            expand_quote=True,
         )
         payload = dict(res.meta)
         screenshots = payload.pop("screenshots", [])
@@ -1231,6 +1233,8 @@ def return_phone_home(task_id: str = "") -> bool:
     try:
         backend = _get_backend()
         with _device_operation_queue.turn("return_home", task_id):
+            for watched in list(_watched_chats):
+                watched.look_for_missed(backend)
             res = backend.keyevent("HOME")
             if not res.ok:
                 logger.error("Phone HOME cleanup was rejected: %s", res.message)
@@ -1245,6 +1249,18 @@ def return_phone_home(task_id: str = "") -> bool:
 # The reply's own budget (wechat.reply tries open_chat twice), spent during
 # the model call so the reply never has to navigate after it.
 _PREOPEN_FULL_ATTEMPTS = 2
+
+
+# Pre-opened chats of running turns; turns of different chats can overlap.
+_watched_chats: List["ChatPreopen"] = []
+
+
+def _send_wechat_reply(backend: PhoneBackend, chat: str, text: str, **options) -> ActionResult:
+    """Every reply goes through here, so no own bubble is read as incoming."""
+    for watched in list(_watched_chats):
+        if _normalize_chat_title(watched.chat) == _normalize_chat_title(chat):
+            watched._sent.append(text)
+    return reply_to_wechat(backend, chat, text, **options)
 
 
 class ChatPreopen:
@@ -1264,6 +1280,9 @@ class ChatPreopen:
         self._started = False
         self._abandoned = False
         self._token: Optional[tuple] = None
+        self._before: Optional[CaptureResult] = None
+        self._sent: List[str] = []
+        self._missed: List[str] = []
         self._thread = threading.Thread(target=self._run, name="wechat-preopen", daemon=True)
 
     def _run(self) -> None:
@@ -1297,6 +1316,8 @@ class ChatPreopen:
                     abandoned = self._abandoned
                     if result.ok and not abandoned:
                         self._token = remember_open_chat(self.chat)
+                        self._before = result.capture
+                        _watched_chats.append(self)
                 if not result.ok or abandoned:
                     # Nothing will use this screen: a failed attempt leaves no
                     # half-navigated WeChat, and an abandoned one has no cleanup.
@@ -1309,7 +1330,39 @@ class ChatPreopen:
         except Exception:
             logger.exception("WeChat pre-open failed")
 
-    def finish(self, timeout: float = 60.0) -> None:
+    def look_for_missed(self, backend: PhoneBackend) -> None:
+        """Read the chat once more before Home hides it.
+
+        WeChat does not notify for the chat on screen, so whatever arrived
+        since it was opened would otherwise never reach the host.
+        """
+        if self._before is None:
+            return
+        try:
+            after = _GuardedBackend(backend, pause_gate.ensure_active()).capture(mode="hierarchy")
+            # Turns of other chats share the phone: this may be their screen.
+            if not _chat_is_open(after, self.chat):
+                return
+            text = missed_text(self._before, after, self._sent)
+            # This turn can come back to the chat, so keep watching from here.
+            self._before, self._sent = after, []
+            if text:
+                self._missed.append(text)
+                logger.info("WeChat chat %r got %d character(s) while it was open", self.chat, len(text))
+        except PhonePaused:
+            pass
+        except Exception:
+            logger.warning("Could not check the open WeChat chat for new messages", exc_info=True)
+
+    def finish(self, timeout: float = 60.0) -> str:
+        """End the turn's use of the chat; returns text that arrived meanwhile."""
+        self._release(timeout)
+        with self._lock:
+            if self in _watched_chats:
+                _watched_chats.remove(self)
+            return "\n".join(self._missed)
+
+    def _release(self, timeout: float) -> None:
         with self._lock:
             self._finished = True
             started = self._started
@@ -1328,6 +1381,7 @@ class ChatPreopen:
             # Under the queue, so a newer pre-open or reply cannot be undone.
             with _device_operation_queue.turn("wechat_preopen_cleanup", generation=generation):
                 if forget_open_chat(token):
+                    self.look_for_missed(backend)
                     backend.keyevent("HOME")
                     logger.info("WeChat pre-open unused; returned Home")
         except PhonePaused:

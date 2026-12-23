@@ -6,6 +6,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from difflib import SequenceMatcher
 from typing import Optional
 
 from .backend import ActionResult, CaptureResult, PhoneBackend
@@ -254,8 +255,19 @@ def _wait_for_chat_header(backend: PhoneBackend, capture: CaptureResult,
 
 def _open_image_bubble(
     backend: PhoneBackend, element: object, *, chat: str, chat_activity: str = "",
+    chat_status_bar: Optional[bool] = None,
 ) -> tuple[Optional[str], CaptureResult]:
     """Inspect one candidate and verify recovery, even after transport errors."""
+    def fullscreen_viewer(value: CaptureResult) -> bool:
+        # The viewer hides the status bar that the chat was showing. Unlike its
+        # toolbar labels, that cannot be imitated by text inside the picture.
+        return (chat_status_bar is True and value.status_bar_visible is False
+                and value.current_package == "com.tencent.mm"
+                and value.current_activity == chat_activity)
+
+    def back_in_chat(value: CaptureResult) -> bool:
+        return _verified_chat(value, chat) and not fullscreen_viewer(value)
+
     image = None
     same_activity_viewer = False
     try:
@@ -274,7 +286,7 @@ def _open_image_bubble(
                         image = preview.png_b64
                         break
                 elif (preview.current_activity == chat_activity
-                      and _same_activity_image_preview(preview)):
+                      and (fullscreen_viewer(preview) or _same_activity_image_preview(preview))):
                     image = preview.png_b64
                     same_activity_viewer = True
                     break
@@ -285,21 +297,23 @@ def _open_image_bubble(
         logger.warning("WeChat image inspection failed; checking recovery", exc_info=True)
 
     try:
-        restored = _wait_for_chat_header(
-            backend, backend.capture(mode="image_hierarchy"), chat, "image_hierarchy")
-        if not _verified_chat(restored, chat):
+        restored = backend.capture(mode="image_hierarchy")
+        if not fullscreen_viewer(restored):
+            restored = _wait_for_chat_header(backend, restored, chat, "image_hierarchy")
+        if not back_in_chat(restored):
             # Do not send BACK to another app or another conversation. Only
             # reverse the observed in-WeChat transition caused by this tap.
             if (restored.current_package != "com.tencent.mm"
                     or not restored.current_activity
                     or (restored.current_activity == chat_activity
+                        and not fullscreen_viewer(restored)
                         and not (same_activity_viewer and not _has_message_input(restored)))):
                 raise ImageRecoveryError("Image inspection left the expected chat")
             backend.keyevent("BACK")
             for _ in range(3):
                 backend.wait(0.15)
                 restored = backend.capture(mode="image_hierarchy")
-                if _verified_chat(restored, chat):
+                if back_in_chat(restored):
                     break
             else:
                 raise ImageRecoveryError("BACK did not restore the original chat")
@@ -396,6 +410,247 @@ def _oldest_visible_time(lines: list[str], now: datetime) -> Optional[datetime]:
     return min(observed, default=None)
 
 
+_FOLDED_END = re.compile(r"(?:\.{2,}|…+)$")
+_PREVIEW_PAGES = 6
+# Tapping these opens something else than a preview: "[Link] …" cards, and links
+# or phone numbers in a message laid out to imitate a quote box.
+_NEVER_TAP = re.compile(r"^\s*[\[【［]|://|www\.|[a-z0-9-]\.[a-z]{2,}|\d{7,}", re.I)
+
+
+@dataclass(frozen=True)
+class _Line:
+    text: str
+    bounds: tuple[int, int, int, int]
+
+
+def _chat_rows(capture: CaptureResult, limit: float) -> list[_Line]:
+    """Text rows of the conversation above *limit*, top to bottom."""
+    lines: list[_Line] = []
+    for e in sorted(capture.elements, key=lambda e: (e.bounds[1], e.bounds[0])):
+        text, (left, top, right, bottom) = (e.text or "").strip(), e.bounds
+        if (e.class_name == "host.ocr.MessageInput" or not text
+                or top < capture.height * 0.08 or bottom > limit
+                # Text inside the avatars on either side.
+                or right <= capture.width * 0.15 or left >= capture.width * 0.86):
+            continue
+        # OCR splits one line at an emoji or a wide space.
+        if lines and top < (lines[-1].bounds[1] + lines[-1].bounds[3]) / 2:
+            before = lines.pop()
+            parts = sorted([(before.bounds[0], before.text), (left, text)])
+            text = " ".join(part for _, part in parts)
+            left, top = min(left, before.bounds[0]), min(top, before.bounds[1])
+            right, bottom = max(right, before.bounds[2]), max(bottom, before.bounds[3])
+        lines.append(_Line(text, (left, top, right, bottom)))
+    return lines
+
+
+def _quoted_messages(capture: CaptureResult) -> list[dict]:
+    """Quote boxes with the message above them, top to bottom.
+
+    WeChat draws ``sender：text`` (at most two lines) in a grey box just under
+    the quoting bubble: nearer than the next bubble, farther than a wrapped
+    line, and starting slightly left of the bubble's text. A quoted picture is
+    only ``sender：`` beside a thumbnail, so its quoted_text is empty.
+    ponytail: judged from OCR positions, for incoming text messages at the
+    default font size; the box colour would be firmer but needs an image library.
+    """
+    entry = next((e for e in capture.elements if e.class_name == "host.ocr.MessageInput"), None)
+    limit = entry.bounds[1] if entry else capture.height
+    lines = _chat_rows(capture, limit)
+
+    def wraps(upper, lower) -> bool:
+        return (lower.bounds[1] - upper.bounds[3] <= capture.height * 0.01
+                and abs(lower.bounds[0] - upper.bounds[0]) < capture.width * 0.06)
+
+    quotes = []
+    for i in range(1, len(lines)):
+        above, box = lines[i - 1], lines[i]
+        match = re.match(r"([^：:]{1,40})[：:]\s*(.*)", box.text)
+        gap = box.bounds[1] - above.bounds[3]
+        if (not match or not capture.height * 0.015 <= gap <= capture.height * 0.033
+                or box.bounds[0] > above.bounds[0] - capture.width * 0.004
+                or above.bounds[0] - box.bounds[0] > capture.width * 0.06
+                or above.bounds[0] > capture.width * 0.3):
+            continue
+        message = [above.text]
+        first = i - 1
+        while first > 0 and wraps(lines[first - 1], lines[first]):
+            first -= 1
+            message.insert(0, lines[first].text)
+        quoted = [match[2].strip()] if match[2].strip() else []
+        if i + 1 < len(lines) and wraps(box, lines[i + 1]):
+            quoted.append(lines[i + 1].text)
+        quotes.append({"message": "\n".join(message), "quoted_sender": match[1].strip(),
+                       "quoted_text": "\n".join(quoted),
+                       "complete": bool(quoted) and not _FOLDED_END.search(quoted[-1]),
+                       "center": ((box.bounds[0] + box.bounds[2]) // 2,
+                                  (box.bounds[1] + box.bounds[3]) // 2)})
+    return quotes
+
+
+def _similar(a: str, b: str) -> float:
+    plain_a, plain_b = re.sub(r"\W", "", a), re.sub(r"\W", "", b)
+    if not plain_a or not plain_b:
+        return float(a.strip() == b.strip())
+    return SequenceMatcher(None, plain_a, plain_b).ratio()
+
+
+def _preview_lines(capture: CaptureResult, *, last: bool = False) -> list:
+    """Whole text lines, without those under the floating "locate in chat" button."""
+    button = capture.height * 0.915
+    bottom = capture.height if last else button
+    return [e for e in sorted(capture.elements, key=lambda e: (e.bounds[1], e.bounds[0]))
+            if (e.text or "").strip()
+            and not (e.bounds[3] > button and re.search("定位到聊天|Locate in", e.text))
+            and e.class_name != "host.ocr.MessageInput"
+            and capture.height * 0.03 <= e.bounds[1] and e.bounds[3] <= bottom]
+
+
+def _new_lines(previous: list, page: list, distance: int) -> list:
+    """Lines of *page* that were not on *previous*, given a scroll of about *distance*.
+
+    Every pair of similar lines suggests a shift; the one that explains most
+    of the lines still on screen wins, so one garbled or split line is harmless.
+    The distance settles ties between repeated sentences.
+    ponytail: the last scroll can stop early, so text repeating one sentence
+    many times may come back with one repetition more or fewer.
+    """
+    if not previous or not page:
+        return page
+    best_key, best_shift = (0.0, 0.0), None
+    shifts = {a.bounds[1] - b.bounds[1] for a in previous for b in page if _similar(a.text, b.text) >= 0.8}
+    for shift in shifts:
+        if not 0 <= shift <= distance * 1.5:
+            continue
+        kept = [e for e in previous if e.bounds[1] - shift >= page[0].bounds[1] - 20]
+        scores = [max((_similar(e.text, other.text) for other in page
+                       if abs(e.bounds[1] - shift - other.bounds[1]) <= 20), default=0.0) for e in kept]
+        key = (round(sum(scores) / max(1, len(scores)), 1), -abs(shift - distance))
+        if key[0] >= 0.6 and (best_shift is None or key > best_key):
+            best_key, best_shift = key, shift
+    if best_shift is None:
+        return page
+    return [e for e in page if e.bounds[1] > previous[-1].bounds[1] - best_shift + 20]
+
+
+def _expand_quote(backend: PhoneBackend, quote: dict, chat_capture: CaptureResult,
+                  chat: str) -> tuple[Optional[str], CaptureResult]:
+    """Open a folded or picture quote, read it, then verify the chat is back.
+
+    Text goes into *quote*; a picture is returned as a screenshot.
+    """
+    image = None
+    chat_activity = chat_capture.current_activity
+    opened = ""  # the page our tap was seen to open; BACK is only for that page
+    if not chat_activity:
+        return None, chat_capture
+
+    def in_chat_viewer(value: CaptureResult) -> bool:
+        # A chat opened from the list shows pictures in its own activity; only
+        # the hidden status bar tells them apart (see _open_image_bubble).
+        return (chat_capture.status_bar_visible is True and value.status_bar_visible is False
+                and value.current_package == "com.tencent.mm"
+                and value.current_activity == chat_activity)
+
+    def back_in_chat(value: CaptureResult) -> bool:
+        return _verified_chat(value, chat) and not in_chat_viewer(value)
+
+    try:
+        def previewing(value: CaptureResult) -> bool:
+            return (value.current_package == "com.tencent.mm"
+                    and "textpreviewui" in (value.current_activity or "").casefold())
+
+        page, lines = chat_capture, []
+        for attempt in range(2):
+            x, y = quote["center"]
+            if not backend.tap(x=x, y=y).ok:
+                break
+            for poll in range(4):
+                if poll == 2 and not attempt and not opened:
+                    break
+                backend.wait(0.4)
+                page = backend.capture(mode="hierarchy")
+                if page.current_package != "com.tencent.mm":
+                    break
+                if in_chat_viewer(page):
+                    opened = chat_activity
+                    break
+                if page.current_activity and page.current_activity != chat_activity:
+                    opened = page.current_activity
+                    lines = _preview_lines(page) if previewing(page) else []
+                    # The activity switches before the preview has painted.
+                    if lines or not previewing(page):
+                        break
+            # WeChat can ignore a tap, or still be moving, right after a chat
+            # opens. Tap once more, where the same quote is now.
+            again = [] if opened or not _verified_chat(page, chat) else [
+                q for q in _quoted_messages(page)
+                if (q["message"], q["quoted_sender"]) == (quote["message"], quote["quoted_sender"])
+                and _similar(q["quoted_text"], quote["quoted_text"]) >= 0.8]
+            if not again:
+                break
+            quote["center"] = again[-1]["center"]
+
+        wanted = re.sub(r"\W", "", quote["quoted_text"])[:24]
+        shown = re.sub(r"\W", "", "".join(e.text for e in lines))[:len(wanted)]
+        # The chat can move between reading and tapping: never report another
+        # message's preview as this quote.
+        if wanted and _similar(wanted, shown) >= 0.6:
+            text, complete = [e.text.strip() for e in lines], False
+            for _ in range(_PREVIEW_PAGES):
+                start, end = int(page.height * 0.75), int(page.height * 0.30)
+                if not backend.swipe(from_xy=(page.width // 2, start), to_xy=(page.width // 2, end),
+                                     duration_ms=1500).ok:  # slow: a fling overshoots
+                    break
+                backend.wait(0.4)
+                page = backend.capture(mode="hierarchy")
+                if not previewing(page):
+                    break
+                following = _preview_lines(page)
+                if len(following) == len(lines) and all(
+                        abs(a.bounds[1] - b.bounds[1]) <= 12 and _similar(a.text, b.text) >= 0.6
+                        for a, b in zip(lines, following)):
+                    # Nothing moved, so this is the end: also take the lines
+                    # beside the button. Blank space alone is no such proof.
+                    text += [e.text.strip() for e in _preview_lines(page, last=True)
+                             if e not in following]
+                    complete = True
+                    break
+                text += [e.text.strip() for e in _new_lines(lines, following, start - end)]
+                lines = following
+            quote.update(quoted_text="\n".join(text), complete=complete)
+        elif not quote["quoted_text"]:
+            # Pixels and activity from one capture: a viewer that closed or
+            # changed in between must not pass as the quoted picture.
+            page = backend.capture(mode="screenshot")
+            if in_chat_viewer(page) or (
+                    page.current_package == "com.tencent.mm" and page.current_activity != chat_activity
+                    and any(marker in page.current_activity.casefold()
+                            for marker in ("imagegallery", "imagepreview"))):
+                image = page.png_b64 or None
+    except Exception:
+        logger.warning("WeChat quote preview failed; checking recovery", exc_info=True)
+
+    try:
+        restored = backend.capture(mode="hierarchy")
+        if restored.current_activity == chat_activity and not in_chat_viewer(restored):
+            restored = _wait_for_chat_header(backend, restored, chat, "hierarchy")
+        # BACK only reverses the page this tap was seen to open.
+        if (opened and restored.current_package == "com.tencent.mm" and restored.current_activity == opened
+                and (opened != chat_activity or in_chat_viewer(restored))):
+            backend.keyevent("BACK")
+            for _ in range(3):
+                backend.wait(0.3)
+                restored = backend.capture(mode="hierarchy")
+                if back_in_chat(restored):
+                    break
+    except Exception as exc:
+        raise ImageRecoveryError("Could not verify return from quote preview") from exc
+    if not back_in_chat(restored):
+        raise ImageRecoveryError("Quote preview did not return to the expected chat")
+    return image, restored
+
+
 def collect_context(
     backend: PhoneBackend,
     chat: str,
@@ -409,6 +664,7 @@ def collect_context(
     max_images: int = 3,
     transcribe_voice: bool = False,
     max_voice: int = 3,
+    expand_quote: bool = False,
 ) -> ActionResult:
     try:
         effective = parse_collection_scope(
@@ -441,6 +697,8 @@ def collect_context(
     max_voice = max(0, min(int(max_voice), 5))
     combined: list[str] = []
     message_candidates: list[dict] = []
+    quotes: list[dict] = []
+    seen_quotes: list[tuple[str, str, str]] = []
     screenshots: list[str] = []
     image_analysis: list[dict] = []
     opened_images = 0
@@ -507,6 +765,7 @@ def collect_context(
                         image, current = _open_image_bubble(
                             backend, image_element, chat=resolved_chat,
                             chat_activity=current.current_activity,
+                            chat_status_bar=current.status_bar_visible,
                         )
                     except ImageRecoveryError as exc:
                         return ActionResult(ok=False, action="wechat_collect_context", message=str(exc),
@@ -541,6 +800,32 @@ def collect_context(
                 if record["status"] != "transcribed":
                     # Do not continue with stale indices or an unknown page.
                     break
+
+        page_quotes = _quoted_messages(current)
+        # Only the newest quote is opened: each preview costs several seconds.
+        folded = [q for q in page_quotes[-1:] if not q["complete"] and not _NEVER_TAP.search(q["quoted_text"])]
+        keys = [(q["message"], q["quoted_sender"], q["quoted_text"]) for q in page_quotes]
+        if expand_quote and page_index == 0 and folded:
+            try:
+                image, current = _expand_quote(backend, folded[-1], current, resolved_chat)
+            except ImageRecoveryError as exc:
+                return ActionResult(ok=False, action="wechat_collect_context", message=str(exc),
+                                    meta={"stop_reason": "quote_recovery_failed", "chat_restored": False})
+            # Unlike text, a picture cannot be matched with its quote, so the box
+            # must still be where it was tapped.
+            if image and any((q["message"], q["quoted_sender"]) == keys[-1][:2]
+                             and abs(q["center"][1] - folded[-1]["center"][1]) <= 20
+                             for q in _quoted_messages(current)):
+                screenshots.append(image)
+                image_analysis.append({"image_index": len(screenshots), "source": "quoted_image",
+                                       **analyze_image(image)})
+                folded[-1].update(complete=True, image_index=len(screenshots))
+        for quote, key in zip(page_quotes, keys):
+            del quote["center"]
+            # Pages overlap, so the same quote can be seen again while scrolling.
+            if not any(key[:2] == old[:2] and _similar(key[2], old[2]) >= 0.8 for old in seen_quotes):
+                quotes.append({**quote, "page": page_index + 1})
+        seen_quotes.extend(keys)
 
         page_lines = _visible_lines(current)
         message_candidates.extend({**item, 'page': page_index + 1}
@@ -652,9 +937,10 @@ def collect_context(
         "coverage": coverage,
         "stop_reason": stop_reason,
         "screenshots": screenshots,
-        "image_count": opened_images if open_images else len(screenshots),
+        "image_count": len(screenshots),
         "message_candidates": message_candidates[:200],
         "message_candidates_note": "Visible text anchors, not stable message IDs or guaranteed bubble boundaries. Element indices and bounds expire after navigation; quoted replies locate the original again.",
+        "quotes": quotes,
         "image_analysis": image_analysis,
         "image_attempts": image_attempts,
         "chat_restored": True if include_images else None,

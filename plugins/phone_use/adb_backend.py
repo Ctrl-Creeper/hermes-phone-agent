@@ -59,6 +59,9 @@ if not _XML_HARDENED:
 
 _REMOTE_SCREENSHOT = "/data/local/tmp/hermes_screen.png"
 _REMOTE_UIDUMP = "/data/local/tmp/hermes_uidump.xml"
+# Android 14+ prints type=statusBars, earlier releases type=ITYPE_STATUS_BAR.
+_STATUS_BAR_VISIBLE = re.compile(
+    r"InsetsSource\b.*?\btype=(?:statusBars|ITYPE_STATUS_BAR)\b.*?\bvisible=(true|false)")
 _HELPER_SERVICE = "com.hermes.phoneagent/.EventSocketService"
 _SET_CLIPBOARD_ACTION = "com.hermes.phoneagent.SET_CLIPBOARD"
 
@@ -271,7 +274,7 @@ class AdbBackend(PhoneBackend):
         elements: List[UIElement] = []
         used_host_ocr = False
         fg = self._get_foreground_app()
-        self._wait_for_window_focus(fg.get("package", ""))
+        status_bar_visible = self._wait_for_window_focus(fg.get("package", ""))
         # WeChat normally benefits from host OCR because its hierarchy is
         # sparse, but image inspection needs ImageView nodes and therefore
         # gets a first attempt at the real accessibility hierarchy.
@@ -326,6 +329,7 @@ class AdbBackend(PhoneBackend):
             current_package=fg.get("package", ""),
             current_activity=fg.get("activity", ""),
             png_bytes_len=len(base64.b64decode(png_b64)) if png_b64 else 0,
+            status_bar_visible=status_bar_visible,
         )
 
     def _recognize_raw_screen(self) -> Optional[List[UIElement]]:
@@ -419,28 +423,33 @@ class AdbBackend(PhoneBackend):
             return (int(m[0][0]), int(m[0][1]), int(m[1][0]), int(m[1][1]))
         return (0, 0, 0, 0)
 
-    def _wait_for_window_focus(self, package: str, timeout: float = 2.5) -> None:
+    def _wait_for_window_focus(self, package: str, timeout: float = 2.5) -> Optional[bool]:
         """Wait until *package* owns window focus before taking a screenshot.
 
         Android marks an app resumed before its first frame is drawn, so a
         screenshot taken then shows the previous app (usually the launcher)
         while being labelled with the new one.
+
+        Returns whether the status bar is showing, read from the same query;
+        None if unknown.
         """
         if not package:
-            return
+            return None
         deadline = time.monotonic() + timeout
         while True:
             try:
                 result = self._adb_shell("dumpsys", "window")
             except (OSError, subprocess.SubprocessError) as exc:
                 logger.debug("window focus query failed: %s", exc)
-                return
+                return None
+            status_bar = _STATUS_BAR_VISIBLE.search(result.stdout)
+            visible = status_bar.group(1) == "true" if status_bar else None
             lines = [line for line in result.stdout.splitlines() if "mCurrentFocus=" in line]
             if not lines or any(f" {package}/" in line for line in lines):
-                return  # unknown format, or focus matches
+                return visible  # unknown format, or focus matches
             if time.monotonic() >= deadline:
                 logger.debug("window focus never reached %s; capturing anyway", package)
-                return
+                return visible
             time.sleep(0.2)
 
     def _get_foreground_app(self) -> Dict[str, str]:

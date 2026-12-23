@@ -268,3 +268,17 @@ def test_modes_that_return_or_inspect_the_image_keep_the_png_route(monkeypatch, 
     capture = backend.capture(mode=mode)
 
     assert capture.png_b64 == "ZmFrZS1wbmc=" and capture.elements[0].text == "Chat"
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("InsetsSource id=9ab0000 type=statusBars frame=[0,0][1080,63] visible=true flags=", True),
+    ("mSource=InsetsSource id=9ab0000 type=statusBars frame=[0,0][1080,63] visible=false flags=", False),
+    ("InsetsSource type=ITYPE_STATUS_BAR frame=[0,0][1080,63] visible=false", False),
+    ("InsetsSource id=1 type=navigationBars frame=[0,2337][1080,2400] visible=false", None),
+])
+def test_window_state_reports_the_status_bar(monkeypatch, line, expected):
+    backend = adb_module.AdbBackend(serial="test")
+    dump = f"  mCurrentFocus=Window{{1 u0 com.tencent.mm/com.tencent.mm.ui.LauncherUI}}\n  {line}\n"
+    monkeypatch.setattr(backend, "_adb_shell",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 0, dump, ""))
+    assert backend._wait_for_window_focus("com.tencent.mm") is expected

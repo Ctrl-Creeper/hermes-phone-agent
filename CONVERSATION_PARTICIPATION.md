@@ -137,8 +137,12 @@ If a private sender keeps pushing requests the agent already declined
 send one brief closing message and end the turn with `COOLDOWN`. That
 conversation then drops notifications for `cooldown_minutes` (default 5),
 including any that arrived during the turn, and nothing is replayed afterwards.
-Telegram receives a short notice instead of the marker. Group turns ignore the
-marker, so text injected by one member cannot mute a whole group.
+Telegram receives a short notice instead of the marker.
+
+In a group, the agent returns `COOLDOWN` when members ask it to be quiet.
+Uninvited replies then pause for `cooldown_minutes`, or for the time the message
+asked for ("quiet for 2 hours" becomes `COOLDOWN 120`, limited to 1 minute to
+24 hours). An @ mention ends the pause early.
 
 A reply may be split into up to three short messages, one `wechat_reply` call
 each. Follow-up calls in the same retained turn reuse the chat the previous

@@ -876,6 +876,34 @@ def test_cooldown_marker_is_inert_outside_a_turn_or_inside_text():
         ParticipationSettings.from_config({'enabled': True, 'cooldown_minutes': 0}, conversation_type='private')
 
 
+@pytest.mark.parametrize('response,minutes', [
+    ('COOLDOWN', 30), ('COOLDOWN 120', 120), (' COOLDOWN 45 minutes\n', 45),
+    ('COOLDOWN 0', 1), ('COOLDOWN 999999', 1440),
+    ('COOLDOWN soon', None), ('COOLDOWN -5', None), ('ok COOLDOWN 5', None),
+])
+def test_group_cooldown_uses_the_requested_duration(response, minutes):
+    from plugins.phone_events.participation import apply_conversation_cooldown, bind_conversation_turn
+
+    async def scenario():
+        done, notices = asyncio.Event(), []
+        async def dispatch(batch):
+            with bind_conversation_turn(batch):
+                notices.append(apply_conversation_cooldown(response_text=response))
+            done.set()
+        scheduler = ConversationParticipation(replace(settings(), cooldown_minutes=30.0), dispatch)
+        scheduler.observe('A', event('Alice: quiet please'), None)
+        await asyncio.wait_for(done.wait(), 1)
+        await asyncio.sleep(.01)
+        remaining = scheduler._lanes['A'].muted_until - asyncio.get_running_loop().time()
+        scheduler.close()
+        if minutes is None:
+            assert notices == [None] and remaining < 0
+        else:
+            assert f' {minutes} 分钟' in notices[0]
+            assert remaining == pytest.approx(minutes * 60, abs=2)
+    asyncio.run(scenario())
+
+
 def test_group_cooldown_holds_uninvited_chatter_and_mention_lifts_it():
     from plugins.phone_events.participation import apply_conversation_cooldown, bind_conversation_turn
 

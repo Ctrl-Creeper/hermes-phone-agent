@@ -221,6 +221,12 @@ Durable send receipts use the composed batch identity plus destination and text;
 they suppress replay of the same batch/send, not arbitrary regroupings of old
 notifications after restart.
 
+WeChat posts no notification for the chat on screen. When a turn opened its
+chat early, the host reads the chat once more before Home and treats new
+incoming text as a normal notification: always in private chats, in groups only
+when it mentions the owner. Nothing is added when the two screens cannot be
+lined up. Pictures or stickers without text are not recovered.
+
 ## Offline verification
 
 ```sh

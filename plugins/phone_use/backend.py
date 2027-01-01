@@ -48,6 +48,8 @@ class CaptureResult:
     current_package: str = ""
     current_activity: str = ""
     png_bytes_len: int = 0
+    # None when the backend cannot tell.
+    status_bar_visible: Optional[bool] = None
 
 
 @dataclass

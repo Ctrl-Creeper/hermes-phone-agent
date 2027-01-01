@@ -1112,3 +1112,48 @@ def test_turn_send_cap_requires_a_positive_integer(limit):
         ParticipationSettings.from_config({
             'enabled': True, 'mention_names': ['agent'], 'max_sends_per_turn': limit,
         })
+
+
+def test_message_that_arrived_on_screen_gets_its_own_turn_through_the_gateway(monkeypatch):
+    """The real dispatch, scheduler and policy; only the phone and model are fake."""
+    import sys
+    from types import SimpleNamespace
+    from plugins.phone_events import adapter
+    monkeypatch.setitem(sys.modules, 'gateway.session', SimpleNamespace(build_session_key=lambda *a, **kw: 'lane'))
+
+    async def scenario():
+        turns, finished = [], ['这条呢', '']
+
+        class Telegram:
+            config, _session_tasks = SimpleNamespace(extra={}), {}
+
+            async def handle_message(self, message):
+                async def turn():
+                    turns.append(message.text)
+                self._session_tasks['lane'] = asyncio.create_task(turn())
+
+        telegram, loop = Telegram(), asyncio.get_running_loop()
+        monkeypatch.setattr(adapter, '_preopen_batch_chat', lambda batch, decision: SimpleNamespace(
+            finish=lambda: finished.pop(0)))
+        owner = make_owner(monkeypatch, None, policy=authorized_policy(kind='private'))
+        del owner._dispatch_participation_batch  # use the real one
+        owner._private_settings = ParticipationSettings.from_config(
+            {'enabled': True, 'quiet_seconds': .02, 'max_wait_seconds': .06}, conversation_type='private')
+        owner._dispatch_to_gateway = lambda text, phone_event, decision: asyncio.run_coroutine_threadsafe(
+            adapter._dispatch_with_event_policy(
+                telegram, SimpleNamespace(channel_prompt=None, source=object(), text=text), decision,
+                phone_event=phone_event), loop)
+        first = event('会议改到几点了', chat='Alice')
+        first.meta['conversation_type'] = 'private'
+        owner._on_raw_event(first)
+        await asyncio.sleep(.6)
+        owner._private_participation.close()
+        return turns
+
+    turns = asyncio.run(scenario())
+    assert len(turns) == 2
+    assert '会议改到几点了' in turns[0] and 'Host notice' not in turns[0]
+    # The first turn stayed silent, so its message is repeated as earlier context.
+    assert '这条呢' in turns[1].split('New observations:')[1]
+    assert '会议改到几点了' not in turns[1].split('New observations:')[1]
+    assert 'arrived while you had it open' in turns[1]

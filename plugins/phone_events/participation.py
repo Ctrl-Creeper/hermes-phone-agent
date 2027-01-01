@@ -278,6 +278,8 @@ class ConversationBatch:
     # Kept only for host policy revalidation, never formatted into model input.
     policy_inputs: tuple[dict[str, str], ...] = field(default=(), repr=False)
     max_sends_per_turn: int = DEFAULT_MAX_SENDS_PER_TURN
+    # Screen text that arrived while the chat was open, so without a notification.
+    missed: str = field(default='', repr=False)
 
     @property
     def destination(self) -> str:
@@ -401,6 +403,11 @@ class ConversationParticipation:
             state.omitted += 1
         self._schedule(lane, state)
         return True
+
+    def waiting_text(self, lane: str) -> str:
+        """Original (unredacted) notifications of the running turn, only to match screen text."""
+        state = self._lanes.get(lane)
+        return '\n'.join(o.policy_input['body'] for o in state.pending) if state is not None else ''
 
     def _schedule(self, lane: str, state: _Lane) -> None:
         if state.timer is not None:

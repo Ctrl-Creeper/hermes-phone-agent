@@ -33,6 +33,10 @@ DEFAULT_MAX_SENDS_PER_TURN = 3
 # requests it already declined (private) or asks it to quiet down (group
 # uninvited backoff, liftable by an @ mention).
 COOLDOWN_MARKER = 'COOLDOWN'
+# "COOLDOWN 120" carries the quiet time, in minutes, that a message asked for.
+_COOLDOWN_RESPONSE = re.compile(COOLDOWN_MARKER + r'(?:\s+([0-9]{1,9})(?:\s*min(?:ute)?s?)?)?')
+# Chat text chooses the duration, so bound it.
+MAX_REQUESTED_COOLDOWN_MINUTES = 24 * 60
 
 # Exponential decay applied to uninvited group reply_tendency per recent
 # uninvited reply (within 5 minutes) so the first chime-in is fast but the
@@ -269,7 +273,7 @@ class ConversationBatch:
     cooldown: bool = False
     # True on the first batch after a group cooldown expired or was lifted.
     cooldown_just_ended: bool = False
-    # Configured cooldown duration for host notices.
+    # Cooldown duration: configured, or the one a message asked for.
     cooldown_minutes: float = 5.0
     # Leading events repeated from earlier batches the agent stayed silent on.
     carried: int = 0
@@ -500,11 +504,11 @@ class ConversationParticipation:
                     logger.info('Conversation %s group cooldown lifted by pending @ mention', lane)
                 else:
                     # Drop what arrived during the turn too; nothing replays afterwards.
-                    state.muted_until = now + self.settings.cooldown_minutes * 60
+                    state.muted_until = now + batch.cooldown_minutes * 60
                     if self.settings.conversation_type == 'group':
                         state.cooldown_pending_resume = True
                     state.pending.clear()
-                    logger.info('Conversation %s cooling down for %g minutes', lane, self.settings.cooldown_minutes)
+                    logger.info('Conversation %s cooling down for %g minutes', lane, batch.cooldown_minutes)
             elif batch.replied:
                 state.replies.append(now)
                 if not batch.invited:
@@ -639,8 +643,11 @@ def guard_conversation_tool(tool_name: str, args: dict | None = None, **kwargs):
 def apply_conversation_cooldown(response_text: str = '', **kwargs):
     """Turn a final COOLDOWN marker into a lane cooldown and an owner notice."""
     batch = _conversation_turn.get()
-    if batch is None or (response_text or '').strip() != COOLDOWN_MARKER:
+    match = _COOLDOWN_RESPONSE.fullmatch((response_text or '').strip())
+    if batch is None or match is None:
         return None
+    if match[1]:
+        batch.cooldown_minutes = float(min(max(int(match[1]), 1), MAX_REQUESTED_COOLDOWN_MINUTES))
     if batch.conversation_type == 'private':
         batch.cooldown = True
         return f'已暂停与 {batch.destination} 的自动回复（对方反复提出不当请求）。'

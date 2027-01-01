@@ -268,3 +268,20 @@ def test_modes_that_return_or_inspect_the_image_keep_the_png_route(monkeypatch, 
     capture = backend.capture(mode=mode)
 
     assert capture.png_b64 == "ZmFrZS1wbmc=" and capture.elements[0].text == "Chat"
+
+
+@pytest.mark.parametrize("label, texts", [("", ["Chat"]), ("Native title", ["", "Native title"])])
+def test_blank_wechat_window_frames_do_not_replace_ocr(monkeypatch, label, texts):
+    """Frames without any text hid the chat title, so pictures were never opened."""
+    backend = _wechat_backend(monkeypatch)
+    monkeypatch.setattr(backend, "_take_screenshot", lambda: "ZmFrZS1wbmc=")
+    monkeypatch.setattr(backend, "_dump_ui_hierarchy", lambda: [
+        UIElement(1, "android.widget.FrameLayout", bounds=(0, 0, 1080, 2400)),
+        UIElement(2, "android.view.View", resource_id="android:id/statusBarBackground",
+                  text=label, bounds=(0, 0, 1080, 63)),
+    ])
+    monkeypatch.setattr(adb_module, "recognize_text", lambda png_b64: [
+        UIElement(1, "host.ocr.Text", text="Chat", bounds=(1, 2, 3, 4), clickable=True)])
+
+    assert [e.text for e in backend.capture(mode="image_hierarchy").elements
+            if not e.class_name.startswith("host.ocr.Message")] == texts

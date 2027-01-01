@@ -336,6 +336,9 @@ def _is_search_page(capture: CaptureResult) -> bool:
     has_result_section = any(
         element.bounds[1] >= title_limit
         and element.bounds[1] < int(capture.height * 0.7)
+        # Headings start at the screen edge. Text inside a message is indented
+        # past the avatar: a forwarded chat card is also labelled "Chat History".
+        and element.bounds[0] < capture.width * 0.15
         and _label(element).casefold() in _SEARCH_RESULT_SECTIONS
         for element in capture.elements
     )

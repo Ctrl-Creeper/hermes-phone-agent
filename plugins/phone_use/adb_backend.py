@@ -286,6 +286,12 @@ class AdbBackend(PhoneBackend):
             if not use_direct_ocr:
                 elements = self._dump_ui_hierarchy()
             hierarchy_usable = _hierarchy_is_usable(elements)
+            if fg.get("package") == "com.tencent.mm" and not any(
+                element.text or element.content_desc for element in elements
+            ):
+                # WeChat sometimes exposes only blank window frames. Trusting
+                # them would discard the OCR title that identifies the chat.
+                hierarchy_usable = False
             if not hierarchy_usable or mode == "image_hierarchy":
                 started = time.monotonic()
                 ocr_elements: List[UIElement] = []

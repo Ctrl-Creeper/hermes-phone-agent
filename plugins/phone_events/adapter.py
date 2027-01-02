@@ -165,6 +165,9 @@ _GROUP_PARTICIPATION_PROMPT = (
     "thoughts, you may send them as up to three short messages, calling "
     "wechat_reply once per message in order; keep code, lists and one-line "
     "answers in one message, and never repeat a sent message. "
+    "Exception: when an @-mentioned request explicitly asks for a number of "
+    "separate messages or parts, send all of them in this turn, up to the "
+    "host's send limit; if it needs more, say so before starting. "
 )
 
 _PRIVATE_PARTICIPATION_PROMPT = (
@@ -1128,6 +1131,7 @@ class PhoneEventAdapter:
             f"[AUTO] [TASK_SOURCE] WeChat {batch.conversation_type} notification batch",
             f"Destination: {_wrap_phone_data(batch.destination)}",
             f"@ mention request: {batch.invited}",
+            f"Send limit this turn: {batch.max_sends_per_turn} messages",
             *([f"Reply tendency (0 = only when invited, 1 = reply to every batch): {describe_reply_tendency(batch.reply_tendency)}",
                f"Invite by mentioning: {' '.join('@' + n for n in self._group_settings.mention_names)}",
                *(["Host notice: the previous cooldown has ended; normal participation has resumed. "

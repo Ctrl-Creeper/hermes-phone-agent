@@ -2086,6 +2086,49 @@ def test_wechat_contains_reply_combines_wrapped_ocr_lines():
     assert wechat_module._contains_reply(capture, reply)
 
 
+@pytest.mark.parametrize("lines, text, tolerant, expected", [
+    (["那机箱就成隐臧成本了，先确认板", "型尺寸、供电和散热接囗"], "那机箱就成隐藏成本了，先确认板型尺寸、供电和散热接口", True, True),
+    (["那机箱就成隐臧成本了，先确认板", "型尺寸、供电和散热接囗"], "那机箱就成隐藏成本了，先确认板型尺寸、供电和散热接口", False, False),
+    (["今天晚上大家一起去吃火锅吧好不好"], "那机箱就成隐藏成本了，先确认板型尺寸", True, False),
+    (["好的明夭见"], "好的明天见", True, False),
+    # Only the end of a long reply fits above the keyboard.
+    (["".join(f"c{n}x" for n in range(60, 100))], "".join(f"c{n}x" for n in range(100)), True, True),
+    (["".join(f"c{n}x" for n in range(0, 40))], "".join(f"c{n}x" for n in range(100)), True, False),
+])
+def test_wechat_contains_reply_tolerates_a_few_ocr_misreads(lines, text, tolerant, expected):
+    from plugins.phone_use import wechat as wechat_module
+    from plugins.phone_use.backend import CaptureResult, UIElement
+    capture = CaptureResult(mode="som", width=1080, height=2400, png_b64=None, elements=[
+        UIElement(n + 1, "host.ocr.Text", text=line, bounds=(200, 600 + 60 * n, 880, 650 + 60 * n))
+        for n, line in enumerate(lines)])
+    assert wechat_module._contains_reply(capture, text, tolerant=tolerant) is expected
+
+
+@pytest.mark.parametrize("before, status", [([], "confirmed"), (["第一段代码已经全部发完了请查收"], "uncertain")])
+def test_wechat_reply_does_not_confirm_from_a_similar_older_message(monkeypatch, before, status):
+    from plugins.phone_use import wechat as wechat_module
+    from plugins.phone_use.backend import ActionResult, CaptureResult, UIElement
+
+    def screen(lines, send=False):
+        elements = [UIElement(n + 1, "host.ocr.Text", text=line, bounds=(200, 500 + 200 * n, 880, 550 + 200 * n))
+                    for n, line in enumerate(lines)]
+        if send:
+            elements.append(UIElement(9, "host.ocr.Text", text="Send", bounds=(920, 1420, 1050, 1480), clickable=True))
+        return CaptureResult(mode="som", width=1080, height=2400, png_b64=None, elements=elements)
+
+    ok = lambda capture: ActionResult(ok=True, action="x", capture=capture)
+    after = before or ["第二段代码已经全部发完了请查牧"]
+    monkeypatch.setattr(wechat_module, "open_chat", lambda *a: ok(screen(before)))
+    monkeypatch.setattr(wechat_module, "_prepare_text_input", lambda b, capture: ok(capture))
+    monkeypatch.setattr(wechat_module, "_settle_capture", lambda b, capture, *a, **k: capture)
+    monkeypatch.setattr(wechat_module, "_run_and_capture",
+                        lambda b, name, run: ok(screen(before, send=True) if name == "set_text" else screen(after)))
+
+    result = wechat_module._reply_once(object(), "Alice", "第二段代码已经全部发完了请查收")
+
+    assert result.meta["delivery_status"] == status
+
+
 def test_wechat_contains_reply_ignores_symbols_ocr_cannot_read():
     # Host OCR drops emoji and normalizes fullwidth tildes/accents; a reply
     # with them must still be confirmed instead of reported as uncertain.

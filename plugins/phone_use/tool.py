@@ -1116,7 +1116,7 @@ def _text_response(res: ActionResult) -> str:
         # the agent reads ok=false as a failure and drops the remaining parts.
         payload["next_step"] = (
             "Do not resend this text. If your reply has further distinct "
-            "messages, continue sending them, then mention the unconfirmed "
+            "messages or numbered parts, continue sending them, then mention the unconfirmed "
             "delivery through Telegram."
         )
     return json.dumps(payload)

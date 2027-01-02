@@ -825,18 +825,37 @@ def _reply_key(text: str) -> str:
     return re.sub(r"[\W_]+", "", decomposed).casefold()
 
 
-def _reply_delivered(capture: CaptureResult, text: str) -> bool:
+def _mostly_contains(observed: str, wanted: str) -> bool:
+    """Find ``wanted`` in one place of ``observed`` despite a few OCR misreads."""
+    if wanted in observed:
+        return True
+    if len(wanted) < 8:
+        return False  # One wrong glyph is too large a share of a short reply.
+    blocks = [block for block in SequenceMatcher(
+        None, wanted, observed, autojunk=False).get_matching_blocks() if block.size >= 2]
+    if not blocks:
+        return False
+    span = blocks[-1].b + blocks[-1].size - blocks[0].b
+    return (sum(block.size for block in blocks) >= len(wanted) * 0.85
+            and span <= len(wanted) * 1.25)
+
+
+def _reply_delivered(capture: CaptureResult, text: str, *, tolerant: bool = False) -> bool:
     """The reply shows as a message and the composer no longer holds it.
 
     WeChat shows the Send button only while the composer has text, and the
     composer's position moves with the keyboard, so a draft can read as a
     visible reply. A labelled Send button means the draft is still unsent.
     """
-    return _labelled_send(capture) is None and _contains_reply(capture, text)
+    return _labelled_send(capture) is None and _contains_reply(capture, text, tolerant=tolerant)
 
 
-def _contains_reply(capture: CaptureResult, text: str) -> bool:
-    """Check that the sent reply is visible in the post-send chat capture."""
+def _contains_reply(capture: CaptureResult, text: str, *, tolerant: bool = False) -> bool:
+    """Check that the sent reply is visible in the post-send chat capture.
+
+    ``tolerant`` accepts a few misread characters, and the end of a reply too
+    long to fit above the keyboard.
+    """
     elements = capture.elements
     wanted = _reply_key(text)
     if not wanted:
@@ -902,9 +921,13 @@ def _contains_reply(capture: CaptureResult, text: str) -> bool:
         else:
             groups.append([candidate])
 
-    return any(
-        wanted in "".join(observed for _, observed in group)
-        for group in groups
+    blocks = ["".join(observed for _, observed in group) for group in groups]
+    if any(wanted in block for block in blocks):
+        return True
+    return tolerant and any(
+        _mostly_contains(block, wanted)
+        or (len(wanted) >= 120 and _mostly_contains(block, wanted[-60:]))
+        for block in blocks
     )
 
 
@@ -1521,6 +1544,9 @@ def _reply_once(backend: PhoneBackend, chat: str, text: str, *, quote_text: str 
             capture=opened.capture,
         )
 
+    # A similar message already on screen must not pass for the new one, so
+    # misreads are only tolerated when nothing like it was there beforehand.
+    tolerant = not quote_text and not _contains_reply(opened.capture, text, tolerant=True)
     quote_meta = {}
     resolved_chat = opened.meta.get('resolved_chat', chat)
     if quote_text:
@@ -1579,18 +1605,18 @@ def _reply_once(backend: PhoneBackend, chat: str, text: str, *, quote_text: str 
     # when fresh captures keep showing the Send button: after a real send the
     # draft clears and that button disappears. Use its current coordinates so
     # a refreshed OCR element index cannot point at a different control.
-    if not quote_text and not _reply_delivered(sent.capture, text) and _find_send(sent.capture) is not None:
+    if not quote_text and not _reply_delivered(sent.capture, text, tolerant=tolerant) and _find_send(sent.capture) is not None:
         sent.capture = _settle_capture(
             backend,
             sent.capture,
             lambda value: (
-                _reply_delivered(value, text) or _find_send(value) is None
+                _reply_delivered(value, text, tolerant=tolerant) or _find_send(value) is None
             ),
             attempts=2,
             until=tapped_at + _SEND_REACTION_SECONDS,
         )
         retry_send = _find_send(sent.capture)
-        if not _reply_delivered(sent.capture, text) and retry_send is not None:
+        if not _reply_delivered(sent.capture, text, tolerant=tolerant) and retry_send is not None:
             retry_x, retry_y = retry_send.center()
             logger.warning(
                 "WeChat Send remained visible after tap; retrying at (%d, %d)",
@@ -1616,7 +1642,7 @@ def _reply_once(backend: PhoneBackend, chat: str, text: str, *, quote_text: str 
                 )
 
     def delivery_visible(value):
-        if not _reply_delivered(value, text):
+        if not _reply_delivered(value, text, tolerant=tolerant):
             return False
         if not quote_text:
             return True
